@@ -1,17 +1,17 @@
 [package]
 name = "gpui-animation"
-version = "0.2.64"
+version = "0.3.0"
 authors = ["ch1ll321 <earlysun.984190929@gmail.com>"]
 license = "MIT OR Apache-2.0"
 keywords = ["gpui", "animation", "ui", "transition"]
-description  = "A lightweight and fluent animation wrapper for GPUI, enabling smooth state-driven transitions with minimal boilerplate."
+description = "A lightweight, VSync-driven declarative animation wrapper for GPUI with easing curves, springs, and presence transitions."
 repository = "https://github.com/chi11321/gpui-animation"
 readme = "README.md"
 categories = ["gui", "rendering"]
 edition = "2024"
 
 [dependencies]
-dashmap = "6.1.0"
-gpui = "0.2.2"
-parking_lot = "0.12.5"
-smol = "2.0.2"
+gpui = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
