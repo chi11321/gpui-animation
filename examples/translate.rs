@@ -124,7 +124,7 @@ impl Render for TranslateDemo {
                                             .bg(rgb(0x181e2d))
                                             .border_color(rgb(c1))
                                     } else {
-                                        state.origin().translate(px(0.0), px(0.0))
+                                        state.origin()
                                     }
                                 },
                             )
