@@ -135,7 +135,7 @@ impl RenderOnce for Button {
                         move |this| this.bg(rest_bg).border_color(rest_border),
                     )
                     .transition_on_hover(
-                        Duration::from_millis(160),
+                        Duration::from_millis(180),
                         Spring::snappy(),
                         move |hovered, this| {
                             if *hovered {
@@ -145,16 +145,26 @@ impl RenderOnce for Button {
                                     } else {
                                         hover_border
                                     })
-                                    .translate_y(px(-2.0))
+                                    .shadow(vec![BoxShadow {
+                                        color: if self.accent {
+                                            rgba(0x3b82f655).into()
+                                        } else {
+                                            rgba(0x38bdf833).into()
+                                        },
+                                        offset: point(px(0.0), px(6.0)),
+                                        blur_radius: px(18.0),
+                                        spread_radius: px(-2.0),
+                                        inset: false,
+                                    }])
                             } else {
-                                this.translate_y(px(0.0))
+                                this
                             }
                         },
                     )
                     .transition_on_click(
                         Duration::from_millis(110),
                         EaseOutQuad,
-                        move |_, this| this.bg(click_bg).translate_y(px(1.0)),
+                        move |_, this| this.bg(click_bg),
                     )
                 },
             )

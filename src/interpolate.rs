@@ -232,6 +232,14 @@ pub trait Interpolatable: Clone {
     fn interpolate(&self, other: &Self, t: f32) -> Self;
 }
 
+/// Optional neutral "zero" endpoint used when interpolating between `None`
+/// (unset property) and `Some(value)` so properties like `inset`, `margin`,
+/// `padding`, `corner_radii`, and `box_shadow` animate smoothly from 0 instead
+/// of snapping in 1 frame.
+pub trait ZeroLike: Sized {
+    fn zero_like(&self) -> Option<Self>;
+}
+
 pub trait FastInterpolatable: Clone {
     fn fast_interpolate(&self, other: &Self, t: f32, out: &mut Self);
 }
@@ -525,16 +533,122 @@ impl<T: Clone + Debug + Default + PartialEq + Interpolatable> Interpolatable for
     }
 }
 
-impl<T: Clone + Debug + Default + PartialEq + Interpolatable> Interpolatable
+impl ZeroLike for Pixels {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        Some(px(0.0))
+    }
+}
+
+impl ZeroLike for Rems {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        Some(Rems(0.0))
+    }
+}
+
+impl ZeroLike for AbsoluteLength {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        Some(match self {
+            AbsoluteLength::Pixels(_) => AbsoluteLength::Pixels(px(0.0)),
+            AbsoluteLength::Rems(_) => AbsoluteLength::Rems(Rems(0.0)),
+        })
+    }
+}
+
+impl ZeroLike for DefiniteLength {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        match self {
+            Self::Absolute(a) => a.zero_like().map(Self::Absolute),
+            Self::Fraction(_) => Some(Self::Fraction(0.0)),
+        }
+    }
+}
+
+impl ZeroLike for Length {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        match self {
+            Self::Definite(d) => d.zero_like().map(Self::Definite),
+            Self::Auto => None,
+        }
+    }
+}
+
+impl ZeroLike for BoxShadow {
+    #[inline]
+    fn zero_like(&self) -> Option<Self> {
+        Some(Self {
+            color: Hsla {
+                a: 0.0,
+                ..self.color
+            },
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: self.inset,
+        })
+    }
+}
+
+#[inline]
+fn interpolate_optional_zero_like<T: Interpolatable + ZeroLike + PartialEq>(
+    from: Option<&T>,
+    to: Option<&T>,
+    t: f32,
+) -> Option<T> {
+    match (from, to) {
+        (Some(a), Some(b)) if a != b => Some(a.interpolate(b, t)),
+        (Some(_), Some(b)) => Some(b.clone()),
+        (None, Some(b)) => {
+            if let Some(zero) = b.zero_like() {
+                Some(zero.interpolate(b, t))
+            } else {
+                Some(b.clone())
+            }
+        }
+        (Some(a), None) => a.zero_like().map(|zero| a.interpolate(&zero, t)),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+fn interpolate_shadow_slices(from: &[BoxShadow], to: &[BoxShadow], t: f32) -> Vec<BoxShadow> {
+    let max_len = from.len().max(to.len());
+    let mut result = Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        match (from.get(i), to.get(i)) {
+            (Some(a), Some(b)) => result.push(a.interpolate(b, t)),
+            (None, Some(b)) => {
+                let zero = b.zero_like().unwrap_or_else(|| b.clone());
+                result.push(zero.interpolate(b, t));
+            }
+            (Some(a), None) => {
+                let zero = a.zero_like().unwrap_or_else(|| a.clone());
+                result.push(a.interpolate(&zero, t));
+            }
+            (None, None) => {}
+        }
+    }
+    result
+}
+
+impl<T: Clone + Debug + Default + PartialEq + Interpolatable + ZeroLike> Interpolatable
     for EdgesRefinement<T>
 {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
         Self {
-            top: optional_refine_interp!(self, other, top, t),
-            right: optional_refine_interp!(self, other, right, t),
-            bottom: optional_refine_interp!(self, other, bottom, t),
-            left: optional_refine_interp!(self, other, left, t),
+            top: interpolate_optional_zero_like(self.top.as_ref(), other.top.as_ref(), t),
+            right: interpolate_optional_zero_like(self.right.as_ref(), other.right.as_ref(), t),
+            bottom: interpolate_optional_zero_like(
+                self.bottom.as_ref(),
+                other.bottom.as_ref(),
+                t,
+            ),
+            left: interpolate_optional_zero_like(self.left.as_ref(), other.left.as_ref(), t),
         }
     }
 }
@@ -551,16 +665,32 @@ impl<T: Clone + Debug + Default + PartialEq + Interpolatable> Interpolatable for
     }
 }
 
-impl<T: Clone + Debug + Default + PartialEq + Interpolatable> Interpolatable
+impl<T: Clone + Debug + Default + PartialEq + Interpolatable + ZeroLike> Interpolatable
     for CornersRefinement<T>
 {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
         Self {
-            top_left: optional_refine_interp!(self, other, top_left, t),
-            top_right: optional_refine_interp!(self, other, top_right, t),
-            bottom_right: optional_refine_interp!(self, other, bottom_right, t),
-            bottom_left: optional_refine_interp!(self, other, bottom_left, t),
+            top_left: interpolate_optional_zero_like(
+                self.top_left.as_ref(),
+                other.top_left.as_ref(),
+                t,
+            ),
+            top_right: interpolate_optional_zero_like(
+                self.top_right.as_ref(),
+                other.top_right.as_ref(),
+                t,
+            ),
+            bottom_right: interpolate_optional_zero_like(
+                self.bottom_right.as_ref(),
+                other.bottom_right.as_ref(),
+                t,
+            ),
+            bottom_left: interpolate_optional_zero_like(
+                self.bottom_left.as_ref(),
+                other.bottom_left.as_ref(),
+                t,
+            ),
         }
     }
 }
@@ -578,10 +708,11 @@ impl<T: Clone + Debug + Default + PartialEq + Interpolatable> Interpolatable for
 impl Interpolatable for BoxShadow {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
+        let blur = refine_interp!(self, other, blur_radius, t);
         Self {
             color: refine_interp!(self, other, color, t),
             offset: refine_interp!(self, other, offset, t),
-            blur_radius: refine_interp!(self, other, blur_radius, t),
+            blur_radius: px(f32::from(blur).max(0.0)),
             spread_radius: refine_interp!(self, other, spread_radius, t),
             inset: if t < 0.5 { self.inset } else { other.inset },
         }
@@ -637,16 +768,18 @@ impl FastInterpolatable for StyleRefinement {
         fast_optional_refine_interp!(self, other, background, t, out);
         fast_optional_refine_interp!(self, other, border_color, t, out);
         fast_refine_interp!(self, other, corner_radii, t, out);
-        fast_optional_refine_interp!(self, other, box_shadow, t, out);
-        // Clamp opacity to [0, 1] so spring overshoot never produces invalid opacity.
-        match (self.opacity, other.opacity) {
-            (Some(a), Some(b)) if a != b => {
-                out.opacity = Some(a.interpolate(&b, t).clamp(0.0, 1.0));
-            }
-            (Some(_), Some(_)) => {}
-            _ => {
-                out.opacity = other.opacity;
-            }
+        // Smoothly bloom/fade box shadows even when one endpoint omits `.shadow(...)`.
+        if self.box_shadow != other.box_shadow {
+            let from = self.box_shadow.as_deref().unwrap_or(&[]);
+            let to = other.box_shadow.as_deref().unwrap_or(&[]);
+            out.box_shadow = Some(interpolate_shadow_slices(from, to, t));
+        }
+        // Treat unset opacity as 1.0 and clamp to [0, 1] so spring overshoot
+        // never produces invalid opacity.
+        if self.opacity != other.opacity {
+            let a = self.opacity.unwrap_or(1.0);
+            let b = other.opacity.unwrap_or(1.0);
+            out.opacity = Some(a.interpolate(&b, t).clamp(0.0, 1.0));
         }
         fast_refine_interp!(self, other, inset, t, out);
 

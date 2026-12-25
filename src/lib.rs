@@ -56,9 +56,9 @@ pub fn reset_all_transitions() {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gpui::{ElementId, Hsla, StyleRefinement, px, rgb};
+    use gpui::{BoxShadow, ElementId, Hsla, Length, StyleRefinement, point, px, rgb};
 
-    use crate::interpolate::{Interpolatable, StyleMask};
+    use crate::interpolate::{FastInterpolatable, Interpolatable, StyleMask};
     use crate::transition::Transition;
     use crate::transition::general::{Delay, EaseOutCubic, Linear};
     use crate::transition::spring::Spring;
@@ -168,5 +168,48 @@ mod tests {
         crate::reset_all_transitions();
         let g_after = crate::transition::global_reset_epoch();
         assert!(g_after > g_before);
+    }
+
+    #[test]
+    fn unset_edges_opacity_and_shadows_interpolate_from_zero_instead_of_snapping() {
+        let from = StyleRefinement::default();
+        let mut to = StyleRefinement::default();
+        to.inset.top = Some(Length::Definite(px(-14.0).into()));
+        to.opacity = Some(0.0);
+        to.box_shadow = Some(vec![BoxShadow {
+            color: Hsla {
+                h: 0.6,
+                s: 0.8,
+                l: 0.5,
+                a: 0.8,
+            },
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        }]);
+
+        let mut mid = from.clone();
+        from.fast_interpolate(&to, 0.5, &mut mid);
+
+        assert_eq!(mid.inset.top, Some(Length::Definite(px(-7.0).into())));
+        assert_eq!(mid.opacity, Some(0.5));
+        let shadows = mid.box_shadow.as_ref().expect("interpolated shadow");
+        assert_eq!(shadows.len(), 1);
+        assert!((shadows[0].color.a - 0.4).abs() < 1e-4);
+        assert!((f32::from(shadows[0].blur_radius) - 10.0).abs() < 1e-4);
+        assert!((f32::from(shadows[0].offset.y) - 4.0).abs() < 1e-4);
+
+        // Reverse direction (Some -> None) should also interpolate toward zero.
+        let mut mid_back = to.clone();
+        to.fast_interpolate(&from, 0.5, &mut mid_back);
+        assert_eq!(mid_back.inset.top, Some(Length::Definite(px(-7.0).into())));
+        assert_eq!(mid_back.opacity, Some(0.5));
+        let back_shadows = mid_back
+            .box_shadow
+            .as_ref()
+            .expect("interpolated shadow back");
+        assert_eq!(back_shadows.len(), 1);
+        assert!((back_shadows[0].color.a - 0.4).abs() < 1e-4);
     }
 }
