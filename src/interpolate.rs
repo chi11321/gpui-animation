@@ -1,16 +1,21 @@
-use std::{
-    fmt::Debug,
-    mem::transmute,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::cell::Cell;
+use std::fmt::Debug;
 
 use gpui::*;
 
-use crate::{
-    animation::AnimationPriority,
-    transition::{Transition, TransitionRegistry},
-};
+thread_local! {
+    static CURRENT_REM_SIZE: Cell<Pixels> = const { Cell::new(px(16.0)) };
+}
+
+#[inline]
+pub(crate) fn set_rem_size(rem: Pixels) {
+    CURRENT_REM_SIZE.with(|cell| cell.set(rem));
+}
+
+#[inline]
+pub(crate) fn current_rem_size() -> Pixels {
+    CURRENT_REM_SIZE.with(Cell::get)
+}
 
 macro_rules! optional_refine_interp {
     ($self:expr, $other:expr, $field:ident, $t:expr) => {
@@ -37,11 +42,14 @@ macro_rules! refine_interp {
 
 macro_rules! fast_optional_refine_interp {
     ($self:expr, $other:expr, $field:ident, $t:expr, $out:expr) => {
-        if let Some(a) = $self.$field.as_ref()
-            && let Some(b) = $other.$field.as_ref()
-            && a.ne(b)
-        {
-            $out.$field = Some(a.interpolate(b, $t));
+        match ($self.$field.as_ref(), $other.$field.as_ref()) {
+            (Some(a), Some(b)) if a.ne(b) => {
+                $out.$field = Some(a.interpolate(b, $t));
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                $out.$field = $other.$field.clone();
+            }
         }
     };
 }
@@ -52,6 +60,172 @@ macro_rules! fast_refine_interp {
             $out.$field = $self.$field.interpolate(&$other.$field, $t);
         }
     };
+}
+
+/// Bitmask of `StyleRefinement` property groups so the engine only overwrites
+/// fields that are actively animated or held by an interactive override,
+/// letting all other static/theme/layout styles pass through fresh each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StyleMask(u32);
+
+impl StyleMask {
+    pub const NONE: Self = Self(0);
+    const SCROLLBAR_WIDTH: u32 = 1 << 0;
+    const ASPECT_RATIO: u32 = 1 << 1;
+    const SIZE: u32 = 1 << 2;
+    const MAX_SIZE: u32 = 1 << 3;
+    const MIN_SIZE: u32 = 1 << 4;
+    const MARGIN: u32 = 1 << 5;
+    const PADDING: u32 = 1 << 6;
+    const BORDER_WIDTHS: u32 = 1 << 7;
+    const GAP: u32 = 1 << 8;
+    const FLEX_BASIS: u32 = 1 << 9;
+    const FLEX_GROW: u32 = 1 << 10;
+    const FLEX_SHRINK: u32 = 1 << 11;
+    const BACKGROUND: u32 = 1 << 12;
+    const BORDER_COLOR: u32 = 1 << 13;
+    const CORNER_RADII: u32 = 1 << 14;
+    const BOX_SHADOW: u32 = 1 << 15;
+    const OPACITY: u32 = 1 << 16;
+    const INSET: u32 = 1 << 17;
+    const TEXT: u32 = 1 << 18;
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Compute the mask of fields that differ between two `StyleRefinement`s.
+    pub fn diff(a: &StyleRefinement, b: &StyleRefinement) -> Self {
+        let mut m = 0u32;
+        if a.scrollbar_width != b.scrollbar_width {
+            m |= Self::SCROLLBAR_WIDTH;
+        }
+        if a.aspect_ratio != b.aspect_ratio {
+            m |= Self::ASPECT_RATIO;
+        }
+        if a.size != b.size {
+            m |= Self::SIZE;
+        }
+        if a.max_size != b.max_size {
+            m |= Self::MAX_SIZE;
+        }
+        if a.min_size != b.min_size {
+            m |= Self::MIN_SIZE;
+        }
+        if a.margin != b.margin {
+            m |= Self::MARGIN;
+        }
+        if a.padding != b.padding {
+            m |= Self::PADDING;
+        }
+        if a.border_widths != b.border_widths {
+            m |= Self::BORDER_WIDTHS;
+        }
+        if a.gap != b.gap {
+            m |= Self::GAP;
+        }
+        if a.flex_basis != b.flex_basis {
+            m |= Self::FLEX_BASIS;
+        }
+        if a.flex_grow != b.flex_grow {
+            m |= Self::FLEX_GROW;
+        }
+        if a.flex_shrink != b.flex_shrink {
+            m |= Self::FLEX_SHRINK;
+        }
+        if a.background != b.background {
+            m |= Self::BACKGROUND;
+        }
+        if a.border_color != b.border_color {
+            m |= Self::BORDER_COLOR;
+        }
+        if a.corner_radii != b.corner_radii {
+            m |= Self::CORNER_RADII;
+        }
+        if a.box_shadow != b.box_shadow {
+            m |= Self::BOX_SHADOW;
+        }
+        if a.opacity != b.opacity {
+            m |= Self::OPACITY;
+        }
+        if a.inset != b.inset {
+            m |= Self::INSET;
+        }
+        if a.text != b.text {
+            m |= Self::TEXT;
+        }
+        Self(m)
+    }
+
+    /// Copy only the masked fields from `src` into `dst`.
+    pub fn apply(self, src: &StyleRefinement, dst: &mut StyleRefinement) {
+        if self.0 == 0 {
+            return;
+        }
+        if self.0 & Self::SCROLLBAR_WIDTH != 0 {
+            dst.scrollbar_width = src.scrollbar_width;
+        }
+        if self.0 & Self::ASPECT_RATIO != 0 {
+            dst.aspect_ratio = src.aspect_ratio;
+        }
+        if self.0 & Self::SIZE != 0 {
+            dst.size = src.size.clone();
+        }
+        if self.0 & Self::MAX_SIZE != 0 {
+            dst.max_size = src.max_size.clone();
+        }
+        if self.0 & Self::MIN_SIZE != 0 {
+            dst.min_size = src.min_size.clone();
+        }
+        if self.0 & Self::MARGIN != 0 {
+            dst.margin = src.margin.clone();
+        }
+        if self.0 & Self::PADDING != 0 {
+            dst.padding = src.padding.clone();
+        }
+        if self.0 & Self::BORDER_WIDTHS != 0 {
+            dst.border_widths = src.border_widths.clone();
+        }
+        if self.0 & Self::GAP != 0 {
+            dst.gap = src.gap.clone();
+        }
+        if self.0 & Self::FLEX_BASIS != 0 {
+            dst.flex_basis = src.flex_basis;
+        }
+        if self.0 & Self::FLEX_GROW != 0 {
+            dst.flex_grow = src.flex_grow;
+        }
+        if self.0 & Self::FLEX_SHRINK != 0 {
+            dst.flex_shrink = src.flex_shrink;
+        }
+        if self.0 & Self::BACKGROUND != 0 {
+            dst.background = src.background.clone();
+        }
+        if self.0 & Self::BORDER_COLOR != 0 {
+            dst.border_color = src.border_color;
+        }
+        if self.0 & Self::CORNER_RADII != 0 {
+            dst.corner_radii = src.corner_radii.clone();
+        }
+        if self.0 & Self::BOX_SHADOW != 0 {
+            dst.box_shadow = src.box_shadow.clone();
+        }
+        if self.0 & Self::OPACITY != 0 {
+            dst.opacity = src.opacity;
+        }
+        if self.0 & Self::INSET != 0 {
+            dst.inset = src.inset.clone();
+        }
+        if self.0 & Self::TEXT != 0 {
+            dst.text = src.text.clone();
+        }
+    }
 }
 
 pub trait Interpolatable: Clone {
@@ -65,21 +239,46 @@ pub trait FastInterpolatable: Clone {
 impl Interpolatable for Hsla {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
-        let mut dt = other.h - self.h;
+        // Clamp t for color channels so spring overshoot never wraps alpha/lightness.
+        let tc = t.clamp(0.0, 1.0);
 
+        // Fast path: same hue/saturation/lightness, only alpha differs.
+        if self.h == other.h && self.s == other.s && self.l == other.l {
+            return Hsla {
+                h: self.h,
+                s: self.s,
+                l: self.l,
+                a: (self.a + (other.a - self.a) * tc).clamp(0.0, 1.0),
+            };
+        }
+
+        // Resolve hue for achromatic endpoints (s == 0 or l == 0/1) to avoid
+        // sweeping through unrelated hues.
+        let h_from = if self.s <= 0.0 || self.l <= 0.0 || self.l >= 1.0 {
+            other.h
+        } else {
+            self.h
+        };
+        let h_to = if other.s <= 0.0 || other.l <= 0.0 || other.l >= 1.0 {
+            self.h
+        } else {
+            other.h
+        };
+
+        // Shortest path around the hue wheel.
+        let mut dt = h_to - h_from;
         if dt > 0.5 {
             dt -= 1.0;
         } else if dt < -0.5 {
             dt += 1.0;
         }
-
-        let h = (self.h + dt * t).rem_euclid(1.0);
+        let h = (h_from + dt * tc).rem_euclid(1.0);
 
         Hsla {
             h,
-            s: self.s + (other.s - self.s) * t,
-            l: self.l + (other.l - self.l) * t,
-            a: self.a + (other.a - self.a) * t,
+            s: (self.s + (other.s - self.s) * tc).clamp(0.0, 1.0),
+            l: (self.l + (other.l - self.l) * tc).clamp(0.0, 1.0),
+            a: (self.a + (other.a - self.a) * tc).clamp(0.0, 1.0),
         }
     }
 }
@@ -94,18 +293,16 @@ impl Interpolatable for f32 {
 impl Interpolatable for Pixels {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
-        let from: f32 = unsafe { transmute(*self) };
-        let to: f32 = unsafe { transmute(*other) };
-
-        from.interpolate(&to, t).into()
+        let from = f32::from(*self);
+        let to = f32::from(*other);
+        px(from.interpolate(&to, t))
     }
 }
 
 impl Interpolatable for Rems {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
-        // fixed cache
-        Rems((self.0.interpolate(&other.0, t) * 120.).round() / 120.)
+        Rems((self.0.interpolate(&other.0, t) * 120.0).round() / 120.0)
     }
 }
 
@@ -120,11 +317,10 @@ impl Interpolatable for AbsoluteLength {
                 AbsoluteLength::Rems(f.interpolate(t_val, t))
             }
             (AbsoluteLength::Rems(f), AbsoluteLength::Pixels(t_val)) => AbsoluteLength::Pixels(
-                f.to_pixels(TransitionRegistry::rem_size())
-                    .interpolate(t_val, t),
+                f.to_pixels(current_rem_size()).interpolate(t_val, t),
             ),
             (AbsoluteLength::Pixels(f), AbsoluteLength::Rems(t_val)) => AbsoluteLength::Pixels(
-                f.interpolate(&t_val.to_pixels(TransitionRegistry::rem_size()), t),
+                f.interpolate(&t_val.to_pixels(current_rem_size()), t),
             ),
         }
     }
@@ -133,7 +329,7 @@ impl Interpolatable for AbsoluteLength {
 impl Interpolatable for FontWeight {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
-        self.0.interpolate(&other.0, t).into()
+        self.0.interpolate(&other.0, t.clamp(0.0, 1.0)).into()
     }
 }
 
@@ -164,20 +360,23 @@ impl ShadowBackground {
     }
 
     fn get_effective_colors(&self) -> [LinearColorStop; 2] {
-        if self.colors[0].eq_none() && self.colors[1].eq_none() {
-            [
-                LinearColorStop {
-                    color: self.solid,
-                    percentage: 0.,
-                },
-                LinearColorStop {
-                    color: self.solid,
-                    percentage: 1.,
-                },
-            ]
-        } else {
-            self.colors.clone()
-        }
+        let fallback = |i: usize| LinearColorStop {
+            color: self.solid,
+            percentage: if i == 0 { 0. } else { 1. },
+        };
+
+        [
+            if self.colors[0].eq_none() {
+                fallback(0)
+            } else {
+                self.colors[0]
+            },
+            if self.colors[1].eq_none() {
+                fallback(1)
+            } else {
+                self.colors[1]
+            },
+        ]
     }
 }
 
@@ -197,7 +396,7 @@ pub trait LinearColorEqNone {
 
 impl LinearColorEqNone for LinearColorStop {
     fn eq_none(&self) -> bool {
-        self.color.h.eq(&0.) && self.color.s.eq(&0.) && self.color.l.eq(&0.) && self.color.a.eq(&0.)
+        self.color.h == 0.0 && self.color.s == 0.0 && self.color.l == 0.0 && self.color.a == 0.0
     }
 }
 
@@ -209,7 +408,7 @@ impl Interpolatable for ShadowBackground {
 
         Self {
             tag: ShadowBackgroundTag::LinearGradient,
-            pad0: other.pad0.clone(),
+            pad0: other.pad0,
             solid: self.solid.interpolate(&other.solid, t),
             gradient_angle_or_pattern_height: refine_interp!(
                 self,
@@ -258,7 +457,6 @@ impl Interpolatable for TextStyleRefinement {
             background_color: optional_refine_interp!(self, other, background_color, t),
             font_size: optional_refine_interp!(self, other, font_size, t),
             font_weight: optional_refine_interp!(self, other, font_weight, t),
-
             ..other.clone()
         }
     }
@@ -269,7 +467,6 @@ impl FastInterpolatable for TextStyleRefinement {
     fn fast_interpolate(&self, other: &Self, t: f32, out: &mut Self) {
         fast_optional_refine_interp!(self, other, color, t, out);
         fast_optional_refine_interp!(self, other, background_color, t, out);
-        // memory leak due to hashmap cache
         fast_optional_refine_interp!(self, other, font_size, t, out);
         fast_optional_refine_interp!(self, other, font_weight, t, out);
     }
@@ -290,7 +487,7 @@ impl Interpolatable for Length {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
         match (self, other) {
-            (Self::Definite(from), Self::Definite(to)) => Self::Definite(from.interpolate(&to, t)),
+            (Self::Definite(from), Self::Definite(to)) => Self::Definite(from.interpolate(to, t)),
             _ => *other,
         }
     }
@@ -386,6 +583,7 @@ impl Interpolatable for BoxShadow {
             offset: refine_interp!(self, other, offset, t),
             blur_radius: refine_interp!(self, other, blur_radius, t),
             spread_radius: refine_interp!(self, other, spread_radius, t),
+            inset: if t < 0.5 { self.inset } else { other.inset },
         }
     }
 }
@@ -401,8 +599,8 @@ impl<T: Interpolatable> Interpolatable for Vec<T> {
             let to = other.get(i);
 
             match (from, to) {
-                (Some(f), Some(_t)) => result.push(f.interpolate(_t, t)),
-                (_, Some(t)) => result.push(t.clone()),
+                (Some(f), Some(to_v)) => result.push(f.interpolate(to_v, t)),
+                (_, Some(to_v)) => result.push(to_v.clone()),
                 _ => {}
             }
         }
@@ -440,58 +638,38 @@ impl FastInterpolatable for StyleRefinement {
         fast_optional_refine_interp!(self, other, border_color, t, out);
         fast_refine_interp!(self, other, corner_radii, t, out);
         fast_optional_refine_interp!(self, other, box_shadow, t, out);
-        fast_optional_refine_interp!(self, other, opacity, t, out);
+        // Clamp opacity to [0, 1] so spring overshoot never produces invalid opacity.
+        match (self.opacity, other.opacity) {
+            (Some(a), Some(b)) if a != b => {
+                out.opacity = Some(a.interpolate(&b, t).clamp(0.0, 1.0));
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                out.opacity = other.opacity;
+            }
+        }
         fast_refine_interp!(self, other, inset, t, out);
 
-        match (&self.text, &other.text) {
-            (Some(from), Some(to)) => {
-                if from.ne(&to) {
-                    from.fast_interpolate(to, t, out.text.as_mut().unwrap());
-                }
-            }
-            (None, Some(to)) => {
-                out.text = Some(to.clone());
-            }
-            _ => {}
+        if self.text != other.text {
+            self.text.fast_interpolate(&other.text, t, &mut out.text);
         }
     }
 }
 
-#[derive(Clone)]
+/// Builder state handed to transition modifier closures (`.transition_when`,
+/// `.transition_on_hover`, `.transition_on_click`).
+///
+/// Implements [`Styled`] so callers can chain normal GPUI style methods
+/// (`.bg(...)`, `.w(...)`, `.opacity(...)`, `.translate_x(...)`, `.origin()`).
+#[derive(Clone, Default)]
 pub struct State<T: FastInterpolatable + Default + PartialEq> {
-    #[allow(dead_code)]
-    pub(crate) origin: T,
-    pub(crate) from: T,
+    pub(crate) origin: Option<std::rc::Rc<T>>,
     pub(crate) to: T,
-    pub(crate) cur: T,
-    pub(crate) progress: f32,
-    pub(crate) start_at: Instant,
-    pub(crate) version: usize,
-    pub(crate) priority: AnimationPriority,
 }
 
 impl<T: FastInterpolatable + Default + PartialEq> PartialEq for State<T> {
     fn eq(&self, other: &Self) -> bool {
         self.to.eq(&other.to)
-    }
-
-    fn ne(&self, other: &Self) -> bool {
-        self.to.ne(&other.to)
-    }
-}
-
-impl<T: FastInterpolatable + Default + PartialEq> Default for State<T> {
-    fn default() -> Self {
-        Self {
-            origin: T::default(),
-            from: T::default(),
-            to: T::default(),
-            cur: T::default(),
-            progress: 1.,
-            start_at: Instant::now(),
-            version: 0,
-            priority: AnimationPriority::Lowest,
-        }
     }
 }
 
@@ -502,66 +680,16 @@ impl Styled for State<StyleRefinement> {
 }
 
 impl<T: FastInterpolatable + Default + PartialEq> State<T> {
+    /// Reset the target style back to the element's resting origin style.
     pub fn origin(mut self) -> Self {
-        self.to = self.origin.clone();
-
+        if let Some(ref origin) = self.origin {
+            self.to = (**origin).clone();
+        }
         self
     }
 
-    pub(crate) fn new(init: T) -> Self {
-        Self {
-            origin: init.clone(),
-            cur: init.clone(),
-            from: init.clone(),
-            to: init,
-            ..Default::default()
-        }
-    }
-
-    pub(crate) fn pre_animated(&mut self, dt: Duration) -> (usize, Duration) {
-        self.version = self.version.wrapping_add(1);
-
-        let is_reversing = self.to == self.from;
-
-        let actual_duration = if is_reversing {
-            dt.mul_f32(self.progress)
-        } else {
-            dt
-        };
-
-        self.from = self.cur.clone();
-        self.start_at = Instant::now();
-
-        self.progress = 0.;
-
-        (self.version, actual_duration)
-    }
-
-    pub(crate) fn animated(
-        &mut self,
-        ss_ver: usize,
-        dt: Duration,
-        transition: &Arc<dyn Transition>,
-        persistent: bool,
-    ) -> bool {
-        if ss_ver != self.version {
-            return true;
-        }
-
-        self.progress = transition.run(self.start_at, dt);
-
-        if self.progress >= 1.0 {
-            self.cur = self.to.clone();
-            if persistent {
-                return false;
-            }
-
-            return true;
-        }
-
-        self.from
-            .fast_interpolate(&self.to, self.progress, &mut self.cur);
-
-        false
+    #[inline]
+    pub(crate) fn from_parts(origin: Option<std::rc::Rc<T>>, base: T) -> Self {
+        Self { origin, to: base }
     }
 }
