@@ -1,0 +1,10 @@
+//! Built-in high-level motion presets for GPUI 0.3.
+//!
+//! Presets package common, opinionated desktop UI choreography on top of the
+//! core [`crate::animation`] and [`crate::transition`] primitives so apps can
+//! opt in with one or two chained calls:
+//!
+//! - [`pop`] — Origin-anchored pop/morph transitions where any interactive
+//!   element becomes the launch point for a modal, popover, or edit sheet.
+
+pub mod pop;

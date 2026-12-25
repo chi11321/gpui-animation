@@ -126,15 +126,16 @@ impl<T: Transition> Delay<T> {
 
 impl<T: Transition> Transition for Delay<T> {
     fn run(&self, start: std::time::Instant, duration: Duration) -> f32 {
-        let elapsed = start.elapsed();
-        if elapsed < self.delay {
+        let elapsed_secs = crate::transition::scaled_elapsed_secs(start);
+        let delay_secs = self.delay.as_secs_f32();
+        if elapsed_secs < delay_secs {
             return 0.0;
         }
-        let active = elapsed.saturating_sub(self.delay);
+        let active_secs = elapsed_secs - delay_secs;
         if duration.is_zero() {
             return 1.0;
         }
-        let t = (active.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let t = (active_secs / duration.as_secs_f32()).clamp(0.0, 1.0);
         self.inner.calculate(t)
     }
 
@@ -143,6 +144,7 @@ impl<T: Transition> Transition for Delay<T> {
     }
 
     fn is_finished(&self, start: std::time::Instant, duration: Duration) -> bool {
-        start.elapsed() >= self.delay.saturating_add(duration)
+        crate::transition::scaled_elapsed_secs(start)
+            >= self.delay.saturating_add(duration).as_secs_f32()
     }
 }

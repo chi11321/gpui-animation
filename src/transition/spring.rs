@@ -140,7 +140,7 @@ impl Spring {
 
 impl Transition for Spring {
     fn run(&self, start: Instant, _duration: Duration) -> f32 {
-        let t = start.elapsed().as_secs_f32();
+        let t = crate::transition::scaled_elapsed_secs(start);
         if self.is_settled(t, 0.0) {
             1.0
         } else {
@@ -154,7 +154,7 @@ impl Transition for Spring {
     }
 
     fn is_finished(&self, start: Instant, _duration: Duration) -> bool {
-        self.is_settled(start.elapsed().as_secs_f32(), 0.0)
+        self.is_settled(crate::transition::scaled_elapsed_secs(start), 0.0)
     }
 
     fn as_spring(&self) -> Option<Spring> {

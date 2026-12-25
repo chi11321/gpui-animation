@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,38 @@ pub mod spring;
 
 use spring::Spring;
 
+/// Process-wide animation playback speed multiplier (`1.0` = normal, `2.0` =
+/// twice as fast, `0.5` = half speed). Stored as `f32::to_bits()` in an
+/// `AtomicU32` for lock-free ~1 ns reads on every animation frame.
+static TIME_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Set the global animation speed multiplier for **all** transitions (springs,
+/// duration-based easing curves, `Delay`, `Presence`, and `preset::pop`).
+///
+/// - `1.0` = normal speed (default)
+/// - `2.0` = 2× faster (half wall-clock duration)
+/// - `0.5` = 0.5× slower (double wall-clock duration)
+///
+/// Non-finite or non-positive values are ignored so a bad config can never
+/// stall or invert running animations.
+pub fn set_time_scale(scale: f32) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    TIME_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// Read the current global animation speed multiplier.
+#[inline]
+pub fn time_scale() -> f32 {
+    f32::from_bits(TIME_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub(crate) fn scaled_elapsed_secs(start: Instant) -> f32 {
+    start.elapsed().as_secs_f32() * time_scale()
+}
+
 /// An easing curve or physical transition model.
 ///
 /// Duration-based curves only need to implement [`Transition::calculate`].
@@ -22,7 +54,7 @@ pub trait Transition: Send + Sync + 'static {
         if duration.is_zero() {
             return 1.0;
         }
-        let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        let t = (scaled_elapsed_secs(start) / duration.as_secs_f32()).clamp(0.0, 1.0);
         self.calculate(t)
     }
 
@@ -31,7 +63,7 @@ pub trait Transition: Send + Sync + 'static {
     /// Returns `true` once the transition has finished and no further frames
     /// need to be scheduled.
     fn is_finished(&self, start: Instant, duration: Duration) -> bool {
-        duration.is_zero() || start.elapsed() >= duration
+        duration.is_zero() || scaled_elapsed_secs(start) >= duration.as_secs_f32()
     }
 
     /// If this transition is a damped spring, returns its parameters so the

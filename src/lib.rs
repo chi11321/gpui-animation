@@ -18,6 +18,7 @@
 
 pub mod animation;
 pub mod presence;
+pub mod preset;
 pub mod transition;
 
 mod transform;
@@ -27,12 +28,30 @@ pub(crate) mod interpolate;
 pub mod prelude {
     pub use crate::animation::{AnimationPriority, TransitionExt};
     pub use crate::presence::{Presence, PresencePhase, PresenceSample};
+    pub use crate::preset::pop::{
+        PopConfig, PopGeometry, PopLaunch, PopOriginExt, PopTarget, PopTransitionExt,
+        clear_pop_origin, pop_launch, pop_origin, record_pop_origin, record_pop_origin_to,
+    };
     pub use crate::transition::Transition;
     pub use crate::transition::general::{
         Delay, EaseInExpo, EaseInOutCubic, EaseInOutQuad, EaseInOutSine, EaseInQuad, EaseOutCubic,
         EaseOutExpo, EaseOutQuad, EaseOutQuart, EaseOutSine, Linear,
     };
     pub use crate::transition::spring::Spring;
+    pub use crate::{set_time_scale, time_scale};
+}
+
+/// Set the global animation speed multiplier for all transitions (springs,
+/// easing curves, `Delay`, `Presence`, and presets).
+///
+/// `1.0` = normal speed, `2.0` = 2× faster, `0.5` = 0.5× slower.
+pub fn set_time_scale(scale: f32) {
+    transition::set_time_scale(scale);
+}
+
+/// Read the current global animation speed multiplier.
+pub fn time_scale() -> f32 {
+    transition::time_scale()
 }
 
 /// Request that any mounted animation state for `id` reset on its next render.
@@ -211,5 +230,89 @@ mod tests {
             .expect("interpolated shadow back");
         assert_eq!(back_shadows.len(), 1);
         assert!((back_shadows[0].color.a - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pop_origin_near_clamps_within_container_and_supports_per_trigger_targets() {
+        use crate::preset::pop::{
+            PopConfig, PopTarget, clear_pop_origin, pop_launch, pop_origin, record_pop_origin,
+            record_pop_origin_to,
+        };
+        use gpui::{Bounds, size};
+
+        let container = Bounds::new(point(px(180.0), px(44.0)), size(px(1000.0), px(700.0)));
+        let cfg = PopConfig::near_origin(size(px(420.0), px(360.0)));
+
+        // No origin → centered fallback inside container.
+        let fallback = cfg.resolve(container, None);
+        assert!(!fallback.has_origin);
+        assert!((f32::from(fallback.rest.x) - 290.0).abs() < 1e-3);
+        assert!((f32::from(fallback.rest.y) - 170.0).abs() < 1e-3);
+
+        // Top-right header click with `PopTarget::Center` → starts right at
+        // the clicked button and lands in the exact center of the container!
+        let key = ElementId::Name("test-pop-modal".into());
+        record_pop_origin_to(key.clone(), point(px(1140.0), px(72.0)), PopTarget::Center);
+        assert_eq!(pop_origin(&key), Some(point(px(1140.0), px(72.0))));
+
+        let to_center = cfg.resolve(container, pop_launch(&key));
+        assert!(to_center.has_origin);
+        assert!((f32::from(to_center.rest.x) - 290.0).abs() < 1e-3);
+        assert!((f32::from(to_center.rest.y) - 170.0).abs() < 1e-3);
+        // Collapsed center sits directly on the local click point `(960, 28)`.
+        let closed_cx = f32::from(to_center.closed.x) + f32::from(to_center.closed_size.width) * 0.5;
+        let closed_cy = f32::from(to_center.closed.y) + f32::from(to_center.closed_size.height) * 0.5;
+        assert!((closed_cx - 960.0).abs() < 1e-3);
+        assert!((closed_cy - 28.0).abs() < 1e-3);
+
+        // Card edit click with default `PopTarget::NearOrigin` → pops right
+        // next to the clicked card and stays within margins.
+        record_pop_origin(key.clone(), point(px(300.0), px(244.0)));
+        let near = cfg.resolve(container, pop_launch(&key));
+        assert!(near.has_origin);
+        assert!(f32::from(near.rest.x) >= 16.0);
+        assert!(f32::from(near.rest.x) + 420.0 <= 1000.0 - 16.0);
+        assert!(f32::from(near.rest.y) >= 16.0);
+        assert!(f32::from(near.rest.y) + 360.0 <= 700.0 - 16.0);
+        assert!(f32::from(near.closed_size.width) < f32::from(near.rest_size.width));
+
+        // Explicit `PopTarget::Normalized` destination.
+        record_pop_origin_to(
+            key.clone(),
+            point(px(300.0), px(244.0)),
+            PopTarget::Normalized(0.5, 0.35),
+        );
+        let norm = cfg.resolve(container, pop_launch(&key));
+        assert!((f32::from(norm.rest.x) - 290.0).abs() < 1e-3);
+
+        clear_pop_origin(key.clone());
+        assert_eq!(pop_origin(&key), None);
+    }
+
+    #[test]
+    fn time_scale_accelerates_and_slows_transitions() {
+        crate::set_time_scale(1.0);
+        assert!((crate::time_scale() - 1.0).abs() < 1e-6);
+
+        let past = Instant::now() - Duration::from_millis(100);
+        let dur = Duration::from_millis(200);
+
+        // At 1.0x, 100ms elapsed of 200ms → ~0.5 progress, not finished.
+        let p1 = Linear.run(past, dur);
+        assert!(p1 > 0.45 && p1 < 0.75, "expected ~0.5 at 1x, got {p1}");
+        assert!(!Linear.is_finished(past, dur));
+
+        // At 2.5x, 100ms elapsed acts like 250ms → finished!
+        crate::set_time_scale(2.5);
+        assert!(Linear.is_finished(past, dur));
+
+        // Invalid values are ignored.
+        crate::set_time_scale(0.0);
+        crate::set_time_scale(-1.0);
+        crate::set_time_scale(f32::NAN);
+        assert!((crate::time_scale() - 2.5).abs() < 1e-6);
+
+        // Restore default for other tests.
+        crate::set_time_scale(1.0);
     }
 }

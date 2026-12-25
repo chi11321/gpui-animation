@@ -121,7 +121,7 @@ impl ElementAnimation {
         };
 
         let (progress, velocity, finished) = if let Some(spring) = leg.transition.as_spring() {
-            let t_secs = leg.start_at.elapsed().as_secs_f32();
+            let t_secs = crate::transition::scaled_elapsed_secs(leg.start_at);
             if spring.is_settled(t_secs, leg.initial_velocity) {
                 (1.0, 0.0, true)
             } else {
