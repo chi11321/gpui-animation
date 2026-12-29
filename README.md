@@ -10,6 +10,7 @@
 - **Zero-Clone Hot Path & Style Pass-Through**: Mutates styles in place on idle and active frames; uses a property mask (`StyleMask`) so untargeted styles (dynamic layout updates, live theme switches) always pass through fresh.
 - **Analytical Spring Physics**: Built-in `Spring::snappy()`, `Spring::smooth()`, `Spring::bouncy()`, and custom `(stiffness, damping, mass)` springs with physical velocity continuity on mid-flight interruption.
 - **Presence Lifecycle**: `Presence` keeps conditionally rendered modals/overlays mounted until their exit animation finishes, then cleanly unmounts them.
+- **High-Level Presets**: `preset::pop` for origin-anchored modal/popover morphs, `preset::backdrop` for unified zero-lag under-element glow/shadow layers, and global `set_time_scale()` for live animation speed control.
 - **Smart Color & Gradient Interpolation**: Shortest-path HSLA hue interpolation (with achromatic endpoint handling and overshoot clamping) plus `LinearGradient` support.
 
 ## 🚀 Getting Started
@@ -67,6 +68,28 @@ fn render_modal(open: bool, window: &mut Window, cx: &mut App) -> impl IntoEleme
 }
 ```
 
+### Unified Backdrop Glow Layer (`preset::backdrop`)
+
+```rust
+use gpui::*;
+use gpui_animation::prelude::*;
+
+fn render_card_grid(cards: Vec<Div>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_3()
+        .children(cards.into_iter().map(|card| {
+            card.with_backdrop_draw(|_bounds, _window, _cx| {
+                Some(Box::new(|bounds, window, _cx| {
+                    window.paint_drop_shadows(bounds, Corners::all(px(10.0)), &[/* ... */]);
+                }))
+            })
+        }))
+        .with_backdrop_layer()
+}
+```
+
 ## 🛠 Supported Properties
 
 | Category | Supported Styles |
@@ -98,6 +121,9 @@ Designed for high-refresh-rate desktop UIs (60 / 120 / 144 / 240 Hz):
 Run any example from the repository root:
 
 ```bash
+cargo run --example backdrop_glow
+cargo run --example pop_origin
+cargo run --example synchronized_drawer
 cargo run --example spring
 cargo run --example presence
 cargo run --example button

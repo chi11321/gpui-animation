@@ -28,6 +28,10 @@ pub(crate) mod interpolate;
 pub mod prelude {
     pub use crate::animation::{AnimationPriority, TransitionExt};
     pub use crate::presence::{Presence, PresencePhase, PresenceSample};
+    pub use crate::preset::backdrop::{
+        BackdropDrawExt, BackdropEmitter, BackdropLayer, BackdropLayerExt, BackdropPaintFn,
+        emit_backdrop_draw,
+    };
     pub use crate::preset::pop::{
         PopConfig, PopGeometry, PopLaunch, PopOriginExt, PopTarget, PopTransitionExt,
         clear_pop_origin, pop_launch, pop_origin, record_pop_origin, record_pop_origin_to,

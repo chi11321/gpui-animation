@@ -4,7 +4,11 @@
 //! core [`crate::animation`] and [`crate::transition`] primitives so apps can
 //! opt in with one or two chained calls:
 //!
+//! - [`backdrop`] — Unified prepaint-collected backdrop layer so card glows
+//!   and drop shadows batch cleanly underneath all sibling surfaces with zero
+//!   1-frame lag.
 //! - [`pop`] — Origin-anchored pop/morph transitions where any interactive
 //!   element becomes the launch point for a modal, popover, or edit sheet.
 
+pub mod backdrop;
 pub mod pop;
