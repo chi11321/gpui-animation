@@ -19,7 +19,10 @@
 pub mod animation;
 pub mod presence;
 pub mod preset;
+pub mod track;
 pub mod transition;
+
+pub use track::{MotionScalar, MotionTrack, lerp_hsla};
 
 mod transform;
 
@@ -40,6 +43,8 @@ pub mod prelude {
         Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverGeometry, PopoverSample,
         PopoverSide,
     };
+    pub use crate::preset::reveal::Reveal;
+    pub use crate::track::{MotionScalar, MotionTrack, lerp_hsla};
     pub use crate::transition::Transition;
     pub use crate::transition::general::{
         Delay, EaseInExpo, EaseInOutCubic, EaseInOutQuad, EaseInOutSine, EaseInQuad, EaseOutCubic,
@@ -322,5 +327,43 @@ mod tests {
 
         // Restore default for other tests.
         crate::set_time_scale(1.0);
+    }
+
+    #[test]
+    fn solid_background_interpolation_preserves_solid_tag() {
+        use crate::interpolate::{ShadowBackground, ShadowBackgroundTag};
+        use gpui::Fill;
+
+        let a: Fill = rgb(0x112233).into();
+        let b: Fill = rgb(0x336699).into();
+        let mid = a.interpolate(&b, 0.5);
+        let Fill::Color(bg) = mid;
+        let shadow = ShadowBackground::from(&bg);
+        assert!(
+            shadow.tag == ShadowBackgroundTag::Solid,
+            "Solid -> Solid interpolation must stay Solid instead of downgrading to LinearGradient"
+        );
+    }
+
+    #[test]
+    fn style_mask_fast_interpolate_only_updates_masked_fields() {
+        let mut from = StyleRefinement::default();
+        from.opacity = Some(0.0);
+        from.size.width = Some(px(100.0).into());
+
+        let mut to = StyleRefinement::default();
+        to.opacity = Some(1.0);
+        to.size.width = Some(px(200.0).into());
+
+        // Mask containing ONLY opacity (simulate a single-property transition).
+        let mut only_opacity_to = from.clone();
+        only_opacity_to.opacity = Some(1.0);
+        let mask = StyleMask::diff(&from, &only_opacity_to);
+
+        let mut out = from.clone();
+        mask.fast_interpolate(&from, &to, 0.5, &mut out);
+        assert_eq!(out.opacity, Some(0.5));
+        // Unmasked width must remain untouched.
+        assert_eq!(out.size.width, Some(px(100.0).into()));
     }
 }

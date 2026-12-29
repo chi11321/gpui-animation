@@ -45,7 +45,6 @@
 //! ```
 
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
@@ -60,30 +59,74 @@ pub type BackdropPaintFn = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)
 type BackdropPrepaintFn =
     Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn> + 'static>;
 
-type BackdropQueue = Rc<RefCell<Vec<(Bounds<Pixels>, BackdropPaintFn)>>>;
+type BackdropCommands = Vec<(Bounds<Pixels>, BackdropPaintFn)>;
 
-thread_local! {
-    /// Stack of active [`BackdropLayer`] queues during GPUI's single-threaded
-    /// depth-first `prepaint` traversal. Supports arbitrarily nested layers.
-    static ACTIVE_BACKDROP_STACK: RefCell<Vec<BackdropQueue>> = const { RefCell::new(Vec::new()) };
+const MAX_POOLED_BUFFERS: usize = 8;
+
+#[derive(Default)]
+struct BackdropStack {
+    /// Stack of active [`BackdropLayer`] command buffers during GPUI's
+    /// single-threaded depth-first `prepaint` traversal.
+    active: Vec<BackdropCommands>,
+    /// Recycled empty `Vec` buffers reused across frames so steady-state
+    /// frames incur zero `Vec` / `Rc` / `RefCell` allocations.
+    pool: Vec<BackdropCommands>,
 }
 
-/// RAII guard that guarantees the pushed queue is popped even if a child's
-/// `prepaint` unwinds.
-struct BackdropStackGuard;
+impl BackdropStack {
+    #[inline]
+    fn push_layer(&mut self) {
+        let buf = self.pool.pop().unwrap_or_default();
+        self.active.push(buf);
+    }
+
+    #[inline]
+    fn pop_layer(&mut self) -> BackdropCommands {
+        self.active.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn recycle(&mut self, mut buf: BackdropCommands) {
+        buf.clear();
+        if self.pool.len() < MAX_POOLED_BUFFERS && buf.capacity() > 0 {
+            self.pool.push(buf);
+        }
+    }
+}
+
+thread_local! {
+    static BACKDROP_STACK: RefCell<BackdropStack> = RefCell::new(BackdropStack::default());
+}
+
+/// RAII guard that guarantees the pushed layer buffer is popped and recycled
+/// even if a child's `prepaint` unwinds.
+struct BackdropStackGuard {
+    active: bool,
+}
 
 impl BackdropStackGuard {
-    fn push(queue: BackdropQueue) -> Self {
-        ACTIVE_BACKDROP_STACK.with(|stack| stack.borrow_mut().push(queue));
-        Self
+    #[inline]
+    fn push() -> Self {
+        BACKDROP_STACK.with(|stack| stack.borrow_mut().push_layer());
+        Self { active: true }
+    }
+
+    #[inline]
+    fn finish(mut self) -> BackdropCommands {
+        self.active = false;
+        BACKDROP_STACK.with(|stack| stack.borrow_mut().pop_layer())
     }
 }
 
 impl Drop for BackdropStackGuard {
     fn drop(&mut self) {
-        ACTIVE_BACKDROP_STACK.with(|stack| {
-            stack.borrow_mut().pop();
-        });
+        if self.active {
+            BACKDROP_STACK.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                let buf = stack.pop_layer();
+                stack.recycle(buf);
+            });
+        }
     }
 }
 
@@ -93,14 +136,15 @@ impl Drop for BackdropStackGuard {
 /// Returns `Ok(())` when absorbed by an enclosing layer, or `Err(paint)` when
 /// no [`BackdropLayer`] is currently active on the prepaint stack so the
 /// caller can fall back to painting inline.
+#[inline]
 pub fn emit_backdrop_draw(
     bounds: Bounds<Pixels>,
     paint: BackdropPaintFn,
 ) -> Result<(), BackdropPaintFn> {
-    ACTIVE_BACKDROP_STACK.with(|stack| {
-        let stack = stack.borrow();
-        if let Some(queue) = stack.last() {
-            queue.borrow_mut().push((bounds, paint));
+    BACKDROP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(queue) = stack.active.last_mut() {
+            queue.push((bounds, paint));
             Ok(())
         } else {
             Err(paint)
@@ -116,6 +160,7 @@ pub struct BackdropLayer {
 }
 
 impl BackdropLayer {
+    #[inline]
     pub fn new(child: impl IntoElement) -> Self {
         Self {
             child: child.into_any_element(),
@@ -125,7 +170,7 @@ impl BackdropLayer {
 
 impl Element for BackdropLayer {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<(Bounds<Pixels>, BackdropPaintFn)>;
+    type PrepaintState = BackdropCommands;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -155,11 +200,9 @@ impl Element for BackdropLayer {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let queue: BackdropQueue = Rc::new(RefCell::new(Vec::new()));
-        let guard = BackdropStackGuard::push(Rc::clone(&queue));
+        let guard = BackdropStackGuard::push();
         self.child.prepaint(window, cx);
-        drop(guard);
-        std::mem::take(&mut *queue.borrow_mut())
+        guard.finish()
     }
 
     fn paint(
@@ -172,9 +215,11 @@ impl Element for BackdropLayer {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for (bounds, paint_fn) in prepaint.drain(..) {
+        let mut commands = std::mem::take(prepaint);
+        for (bounds, paint_fn) in commands.drain(..) {
             paint_fn(bounds, window, cx);
         }
+        BACKDROP_STACK.with(|stack| stack.borrow_mut().recycle(commands));
         self.child.paint(window, cx);
     }
 }
@@ -183,25 +228,31 @@ impl Element for BackdropLayer {
 /// post-scroll `Bounds<Pixels>` during `prepaint` and emits an optional
 /// backdrop paint closure into the nearest enclosing [`BackdropLayer`] (or
 /// paints it inline right before `child` when no enclosing layer exists).
-pub struct BackdropEmitter {
+///
+/// Generic over `F` so callers pay **zero** heap allocation for the `on_prepaint`
+/// closure (especially important for large grids where most cards are idle).
+pub struct BackdropEmitter<F = BackdropPrepaintFn> {
     child: AnyElement,
-    on_prepaint: Option<BackdropPrepaintFn>,
+    on_prepaint: Option<F>,
 }
 
-impl BackdropEmitter {
-    pub fn new(
-        child: impl IntoElement,
-        on_prepaint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn>
-        + 'static,
-    ) -> Self {
+impl<F> BackdropEmitter<F>
+where
+    F: FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn> + 'static,
+{
+    #[inline]
+    pub fn new(child: impl IntoElement, on_prepaint: F) -> Self {
         Self {
             child: child.into_any_element(),
-            on_prepaint: Some(Box::new(on_prepaint)),
+            on_prepaint: Some(on_prepaint),
         }
     }
 }
 
-impl Element for BackdropEmitter {
+impl<F> Element for BackdropEmitter<F>
+where
+    F: FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn> + 'static,
+{
     type RequestLayoutState = ();
     type PrepaintState = Option<(Bounds<Pixels>, BackdropPaintFn)>;
 
@@ -271,6 +322,7 @@ pub trait BackdropLayerExt: IntoElement + Sized {
     /// Wrap this element in a [`BackdropLayer`] so descendant elements using
     /// [`BackdropDrawExt::with_backdrop_draw`] have their backdrop draws
     /// batched underneath all children in a single pass.
+    #[inline]
     fn with_backdrop_layer(self) -> BackdropLayer {
         BackdropLayer::new(self)
     }
@@ -287,11 +339,11 @@ pub trait BackdropDrawExt: IntoElement + Sized {
     ///
     /// Return `None` from `on_prepaint` when the effect is idle to avoid any
     /// closure allocation or paint work.
-    fn with_backdrop_draw(
-        self,
-        on_prepaint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn>
-        + 'static,
-    ) -> BackdropEmitter {
+    #[inline]
+    fn with_backdrop_draw<F>(self, on_prepaint: F) -> BackdropEmitter<F>
+    where
+        F: FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Option<BackdropPaintFn> + 'static,
+    {
         BackdropEmitter::new(self, on_prepaint)
     }
 }
@@ -316,32 +368,30 @@ mod tests {
 
     #[test]
     fn nested_backdrop_layers_route_to_nearest_enclosing_queue() {
-        let outer: BackdropQueue = Rc::new(RefCell::new(Vec::new()));
-        let inner: BackdropQueue = Rc::new(RefCell::new(Vec::new()));
-
-        let _outer_guard = BackdropStackGuard::push(Rc::clone(&outer));
+        let outer_guard = BackdropStackGuard::push();
         assert!(emit_backdrop_draw(sample_bounds(10.0), Box::new(|_, _, _| {})).is_ok());
 
-        {
-            let _inner_guard = BackdropStackGuard::push(Rc::clone(&inner));
+        let inner = {
+            let inner_guard = BackdropStackGuard::push();
             assert!(emit_backdrop_draw(sample_bounds(20.0), Box::new(|_, _, _| {})).is_ok());
             assert!(emit_backdrop_draw(sample_bounds(30.0), Box::new(|_, _, _| {})).is_ok());
-        }
+            inner_guard.finish()
+        };
 
-        // Back on the outer layer after inner guard drops.
+        // Back on the outer layer after inner guard finished.
         assert!(emit_backdrop_draw(sample_bounds(40.0), Box::new(|_, _, _| {})).is_ok());
+        let outer = outer_guard.finish();
 
-        assert_eq!(inner.borrow().len(), 2);
-        assert_eq!(outer.borrow().len(), 2);
-        assert_eq!(f32::from(outer.borrow()[0].0.origin.x), 10.0);
-        assert_eq!(f32::from(outer.borrow()[1].0.origin.x), 40.0);
+        assert_eq!(inner.len(), 2);
+        assert_eq!(outer.len(), 2);
+        assert_eq!(f32::from(outer[0].0.origin.x), 10.0);
+        assert_eq!(f32::from(outer[1].0.origin.x), 40.0);
     }
 
     #[test]
     fn stack_guard_cleans_up_on_unwind() {
-        let queue: BackdropQueue = Rc::new(RefCell::new(Vec::new()));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = BackdropStackGuard::push(Rc::clone(&queue));
+            let _guard = BackdropStackGuard::push();
             let _ = emit_backdrop_draw(sample_bounds(5.0), Box::new(|_, _, _| {}));
             panic!("simulated prepaint panic");
         }));

@@ -12,7 +12,10 @@
 //! - [`popover`] — Non-scaling directional-slide floating popovers driven by
 //!   [`crate::presence::Presence`], sliding up when opening above the trigger
 //!   and down when opening below.
+//! - [`reveal`] — Declarative directional slide + opacity presence wrapper
+//!   ([`reveal::Reveal`]) for floating pills, toolbar items, and disclosures.
 
 pub mod backdrop;
 pub mod pop;
 pub mod popover;
+pub mod reveal;

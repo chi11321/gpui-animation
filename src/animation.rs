@@ -1,12 +1,12 @@
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{prelude::FluentBuilder, *};
 
-use crate::interpolate::{FastInterpolatable, State, StyleMask, set_rem_size};
+use crate::interpolate::{State, StyleMask, set_rem_size};
 use crate::transition::{
-    IntoArcTransition, Transition, general::Linear, global_reset_epoch, item_reset_epoch,
+    IntoArcTransition, Transition, TransitionKind, global_reset_epoch, item_reset_epoch,
+    item_reset_version, scaled_elapsed_secs,
 };
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -29,7 +29,7 @@ type StyleModifier = Box<dyn FnOnce(State<StyleRefinement>) -> State<StyleRefine
 
 struct DeclarativeTransition {
     duration: Duration,
-    transition: Arc<dyn Transition>,
+    transition: TransitionKind,
     priority: AnimationPriority,
     modifier: StyleModifier,
 }
@@ -43,7 +43,7 @@ struct ActiveLeg {
     reversing_adjusted_start: StyleRefinement,
     reversing_factor: f32,
     duration: Duration,
-    transition: Arc<dyn Transition>,
+    transition: TransitionKind,
     start_at: Instant,
     /// Normalized velocity carried into a spring when interrupted mid-flight.
     initial_velocity: f32,
@@ -52,7 +52,7 @@ struct ActiveLeg {
     velocity: f32,
     mask: StyleMask,
     /// Transient click pulses return automatically to `return_to` once done.
-    return_after: Option<(Duration, Arc<dyn Transition>)>,
+    return_after: Option<(Duration, TransitionKind)>,
 }
 
 /// Per-element animation state stored inside GPUI's `window.use_keyed_state`.
@@ -60,6 +60,7 @@ struct ActiveLeg {
 struct ElementAnimation {
     initialized: bool,
     global_epoch: u64,
+    item_reset_version: u64,
     item_epoch: u64,
     /// Pre-transition base style of the element (before any `transition_when*`
     /// or hover/click modifiers). Returned by [`State::origin`].
@@ -80,11 +81,12 @@ struct ElementAnimation {
 }
 
 impl ElementAnimation {
-    fn new(global_epoch: u64, item_epoch: u64) -> Self {
+    fn new(global_epoch: u64, item_reset_version: u64, item_epoch: u64) -> Self {
         let empty = Rc::new(StyleRefinement::default());
         Self {
             initialized: false,
             global_epoch,
+            item_reset_version,
             item_epoch,
             origin: Rc::clone(&empty),
             resting: empty,
@@ -97,10 +99,11 @@ impl ElementAnimation {
         }
     }
 
-    fn reset(&mut self, global_epoch: u64, item_epoch: u64) {
+    fn reset(&mut self, global_epoch: u64, item_reset_version: u64, item_epoch: u64) {
         let empty = Rc::new(StyleRefinement::default());
         self.initialized = false;
         self.global_epoch = global_epoch;
+        self.item_reset_version = item_reset_version;
         self.item_epoch = item_epoch;
         self.origin = Rc::clone(&empty);
         self.resting = empty;
@@ -113,26 +116,20 @@ impl ElementAnimation {
     }
 
     /// Sample and advance any active leg **in place** at the current instant.
-    /// Zero `StyleRefinement` clones while animating.
+    /// Zero `StyleRefinement` clones, single clock read, single curve/spring
+    /// evaluation, and bitmask-scoped field interpolation.
     /// Returns `true` if another animation frame must be requested.
     fn advance(&mut self) -> bool {
         let Some(leg) = self.active.as_mut() else {
             return false;
         };
 
-        let (progress, velocity, finished) = if let Some(spring) = leg.transition.as_spring() {
-            let t_secs = crate::transition::scaled_elapsed_secs(leg.start_at);
-            if spring.is_settled(t_secs, leg.initial_velocity) {
-                (1.0, 0.0, true)
-            } else {
-                let (pos, vel) = spring.sample_with_velocity(t_secs, leg.initial_velocity);
-                (pos, vel, false)
-            }
-        } else {
-            let p = leg.transition.run(leg.start_at, leg.duration);
-            let done = leg.transition.is_finished(leg.start_at, leg.duration);
-            (if done { 1.0 } else { p }, 0.0, done)
-        };
+        let elapsed_secs = scaled_elapsed_secs(leg.start_at);
+        let (progress, velocity, finished) = leg.transition.sample_at_with_velocity(
+            elapsed_secs,
+            leg.duration,
+            leg.initial_velocity,
+        );
 
         leg.progress = progress;
         leg.velocity = velocity;
@@ -164,10 +161,11 @@ impl ElementAnimation {
             return false;
         }
 
-        // Disjoint borrow: interpolate directly into `self.cur` with zero clones.
+        // Disjoint borrow: interpolate ONLY the dirty bitmask fields directly
+        // into `self.cur` with zero clones.
         let Self { cur, active, .. } = self;
         let leg = active.as_ref().unwrap();
-        leg.from.fast_interpolate(&leg.to, progress, cur);
+        leg.mask.fast_interpolate(&leg.from, &leg.to, progress, cur);
         true
     }
 
@@ -177,8 +175,8 @@ impl ElementAnimation {
         &mut self,
         target: StyleRefinement,
         duration: Duration,
-        transition: Arc<dyn Transition>,
-        return_after: Option<(Duration, Arc<dyn Transition>)>,
+        transition: TransitionKind,
+        return_after: Option<(Duration, TransitionKind)>,
     ) {
         let diff_mask = StyleMask::diff(&self.cur, &target);
         if diff_mask.is_empty() {
@@ -187,7 +185,7 @@ impl ElementAnimation {
             return;
         }
 
-        let is_spring = transition.as_spring().is_some();
+        let is_spring = transition.is_spring();
         if duration.is_zero() && !is_spring {
             self.cur = target;
             self.active = None;
@@ -244,19 +242,31 @@ where
     id: ElementId,
     child: E,
     has_declarative_call: bool,
-    declarative_transitions: Vec<DeclarativeTransition>,
-    hover_transition: Option<(Duration, Arc<dyn Transition>)>,
-    click_transition: Option<(Duration, Arc<dyn Transition>)>,
-    on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
-    hover_modifier: Option<Rc<dyn Fn(&bool, State<StyleRefinement>) -> State<StyleRefinement>>>,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    /// Inline slot for the first declarative transition so the 95% single-arm
+    /// case never heap-allocates a `Vec`.
+    first_declarative: Option<DeclarativeTransition>,
+    extra_declarative: Vec<DeclarativeTransition>,
+    hover_transition: Option<(Duration, TransitionKind)>,
+    click_transition: Option<(Duration, TransitionKind)>,
+    on_hover: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
+    hover_modifier: Option<Box<dyn Fn(&bool, State<StyleRefinement>) -> State<StyleRefinement>>>,
+    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     click_modifier:
-        Option<Rc<dyn Fn(&ClickEvent, State<StyleRefinement>) -> State<StyleRefinement>>>,
+        Option<Box<dyn Fn(&ClickEvent, State<StyleRefinement>) -> State<StyleRefinement>>>,
 }
 
 impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder + Styled + 'static>
     AnimatedWrapper<E>
 {
+    #[inline]
+    fn push_declarative(&mut self, decl: DeclarativeTransition) {
+        if self.first_declarative.is_none() {
+            self.first_declarative = Some(decl);
+        } else {
+            self.extra_declarative.push(decl);
+        }
+    }
+
     pub fn transition_on_hover<T, I>(
         mut self,
         duration: Duration,
@@ -267,8 +277,8 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
         T: Transition + 'static,
         I: IntoArcTransition<T>,
     {
-        self.hover_transition = Some((duration, transition.into_arc()));
-        self.hover_modifier = Some(Rc::new(modifier));
+        self.hover_transition = Some((duration, TransitionKind::from_input(transition)));
+        self.hover_modifier = Some(Box::new(modifier));
         self
     }
 
@@ -282,13 +292,13 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
         T: Transition + 'static,
         I: IntoArcTransition<T>,
     {
-        self.click_transition = Some((duration, transition.into_arc()));
-        self.click_modifier = Some(Rc::new(modifier));
+        self.click_transition = Some((duration, TransitionKind::from_input(transition)));
+        self.click_modifier = Some(Box::new(modifier));
         self
     }
 
     pub fn on_hover(mut self, listener: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        self.on_hover = Some(Rc::new(listener));
+        self.on_hover = Some(Box::new(listener));
         self
     }
 
@@ -296,7 +306,7 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
         mut self,
         listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_click = Some(Rc::new(listener));
+        self.on_click = Some(Box::new(listener));
         self
     }
 
@@ -334,9 +344,9 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
     {
         self.has_declarative_call = true;
         if condition {
-            self.declarative_transitions.push(DeclarativeTransition {
+            self.push_declarative(DeclarativeTransition {
                 duration,
-                transition: transition.into_arc(),
+                transition: TransitionKind::from_input(transition),
                 priority,
                 modifier: Box::new(then),
             });
@@ -381,16 +391,16 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
     {
         self.has_declarative_call = true;
         if condition {
-            self.declarative_transitions.push(DeclarativeTransition {
+            self.push_declarative(DeclarativeTransition {
                 duration,
-                transition: transition.into_arc(),
+                transition: TransitionKind::from_input(transition),
                 priority,
                 modifier: Box::new(then),
             });
         } else {
-            self.declarative_transitions.push(DeclarativeTransition {
+            self.push_declarative(DeclarativeTransition {
                 duration,
-                transition: transition.into_arc(),
+                transition: TransitionKind::from_input(transition),
                 priority,
                 modifier: Box::new(else_fn),
             });
@@ -432,9 +442,9 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
     {
         self.has_declarative_call = true;
         if option.is_some() {
-            self.declarative_transitions.push(DeclarativeTransition {
+            self.push_declarative(DeclarativeTransition {
                 duration,
-                transition: transition.into_arc(),
+                transition: TransitionKind::from_input(transition),
                 priority,
                 modifier: Box::new(then),
             });
@@ -476,9 +486,9 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
     {
         self.has_declarative_call = true;
         if option.is_none() {
-            self.declarative_transitions.push(DeclarativeTransition {
+            self.push_declarative(DeclarativeTransition {
                 duration,
-                transition: transition.into_arc(),
+                transition: TransitionKind::from_input(transition),
                 priority,
                 modifier: Box::new(then),
             });
@@ -492,7 +502,8 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
             id: id.into(),
             child,
             has_declarative_call: false,
-            declarative_transitions: Vec::new(),
+            first_declarative: None,
+            extra_declarative: Vec::new(),
             hover_transition: None,
             click_transition: None,
             on_click: None,
@@ -529,19 +540,34 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
         set_rem_size(window.rem_size());
 
         let global_epoch = global_reset_epoch();
-        let item_epoch = item_reset_epoch(&self.id);
-        let key = ElementId::NamedChild(self.id.clone().into(), "__gpui_anim_state".into());
-        let anim_entity =
-            window.use_keyed_state(key, cx, |_, _| ElementAnimation::new(global_epoch, item_epoch));
+        let item_version = item_reset_version();
+        let id_ref = &self.id;
+        // Keyed directly by `(GlobalElementId, TypeId::of::<Entity<ElementAnimation>>())`
+        // inside GPUI's element state table — zero `ElementId::NamedChild` Box
+        // allocation per frame and guaranteed distinct from `div().id(...)` and `Presence`.
+        let anim_entity = window.use_keyed_state(self.id.clone(), cx, |_, _| {
+            let item_epoch = item_reset_epoch(id_ref);
+            ElementAnimation::new(global_epoch, item_version, item_epoch)
+        });
 
         // Move `child`'s style out in O(1) — zero clones on the hot path.
         let mut desired = std::mem::take(self.child.style());
         let has_declarative_call = self.has_declarative_call;
-        let declarative_transitions = self.declarative_transitions;
+        let first_declarative = self.first_declarative;
+        let extra_declarative = self.extra_declarative;
 
         let (resolved_style, needs_next_frame) = anim_entity.update(cx, |anim, _| {
-            if anim.global_epoch != global_epoch || anim.item_epoch != item_epoch {
-                anim.reset(global_epoch, item_epoch);
+            if anim.global_epoch != global_epoch {
+                let item_epoch = item_reset_epoch(id_ref);
+                anim.reset(global_epoch, item_version, item_epoch);
+            } else if anim.item_reset_version != item_version {
+                // Only touches the reset mutex on the single frame after a
+                // `reset_transition` call — zero locks on all normal frames.
+                anim.item_reset_version = item_version;
+                let item_epoch = item_reset_epoch(id_ref);
+                if anim.item_epoch != item_epoch {
+                    anim.reset(global_epoch, item_version, item_epoch);
+                }
             }
 
             // 1. Advance any active animation in place (zero clones).
@@ -554,29 +580,32 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
             }
 
             // 2. Evaluate declarative transitions in place on `desired`.
-            let decl_count = declarative_transitions.len();
-            let matched_declarative = decl_count > 0;
-            let mut chosen_spec: Option<(Duration, Arc<dyn Transition>, AnimationPriority)> = None;
+            let matched_declarative = first_declarative.is_some();
+            let mut chosen_spec: Option<(Duration, TransitionKind, AnimationPriority)> = None;
 
-            if decl_count == 1 {
-                // Common case (95% of call sites): single declarative modifier,
-                // zero intermediate clones.
-                let decl = declarative_transitions.into_iter().next().unwrap();
-                let next =
-                    (decl.modifier)(State::from_parts(Some(Rc::clone(&anim.origin)), desired));
-                desired = next.to;
-                chosen_spec = Some((decl.duration, decl.transition, decl.priority));
-            } else if decl_count > 1 {
-                // Multiple chained declarative modifiers (e.g. `Tabs` per-index
-                // arms): apply each in place and prefer the timing of whichever
-                // arm actually mutated the style.
-                for decl in declarative_transitions {
-                    let prev_mask_probe = desired.clone();
-                    let next =
-                        (decl.modifier)(State::from_parts(Some(Rc::clone(&anim.origin)), desired));
+            if let Some(first) = first_declarative {
+                if extra_declarative.is_empty() {
+                    // Common case (95% of call sites): single declarative
+                    // modifier, zero intermediate clones, zero Vec allocation.
+                    let next = (first.modifier)(State::from_parts(
+                        Some(Rc::clone(&anim.origin)),
+                        desired,
+                    ));
                     desired = next.to;
-                    if desired != prev_mask_probe || chosen_spec.is_none() {
-                        chosen_spec = Some((decl.duration, decl.transition, decl.priority));
+                    chosen_spec = Some((first.duration, first.transition, first.priority));
+                } else {
+                    // Multiple chained declarative modifiers: apply each in
+                    // place and prefer the timing of whichever arm mutated style.
+                    for decl in std::iter::once(first).chain(extra_declarative) {
+                        let prev_mask_probe = desired.clone();
+                        let next = (decl.modifier)(State::from_parts(
+                            Some(Rc::clone(&anim.origin)),
+                            desired,
+                        ));
+                        desired = next.to;
+                        if desired != prev_mask_probe || chosen_spec.is_none() {
+                            chosen_spec = Some((decl.duration, decl.transition, decl.priority));
+                        }
                     }
                 }
             }
@@ -662,7 +691,7 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
             let hover_mod = self.hover_modifier;
             let (hover_dur, hover_trans) = self
                 .hover_transition
-                .unwrap_or_else(|| (Duration::ZERO, Arc::new(Linear)));
+                .unwrap_or_else(|| (Duration::ZERO, TransitionKind::linear()));
             let anim_for_hover = anim_entity.clone();
 
             root = root.on_hover(move |hovered, window, cx| {
@@ -719,7 +748,7 @@ impl<E: IntoElement + StatefulInteractiveElement + ParentElement + FluentBuilder
             let click_mod = self.click_modifier;
             let (click_dur, click_trans) = self
                 .click_transition
-                .unwrap_or_else(|| (Duration::ZERO, Arc::new(Linear)));
+                .unwrap_or_else(|| (Duration::ZERO, TransitionKind::linear()));
             let anim_for_click = anim_entity;
 
             root = root.on_click(move |event, window, cx| {

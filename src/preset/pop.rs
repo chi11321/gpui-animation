@@ -36,7 +36,8 @@
 //!     );
 //! ```
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -56,8 +57,12 @@ pub struct PopLaunch {
     pub target: Option<PopTarget>,
 }
 
-static POP_LAUNCHES: LazyLock<Mutex<HashMap<ElementId, PopLaunch>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_POP_LAUNCHES: usize = 128;
+
+static POP_LAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static POP_LAUNCHES: LazyLock<Mutex<VecDeque<(ElementId, PopLaunch)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(16)));
 
 /// Record a window-space pointer coordinate as the launch origin for `key`,
 /// using the modal's default [`PopConfig::target`].
@@ -85,14 +90,21 @@ fn record_pop_launch(
     target: Option<PopTarget>,
 ) {
     let key = key.into();
-    if let Ok(mut map) = POP_LAUNCHES.lock() {
-        map.insert(
+    if let Ok(mut queue) = POP_LAUNCHES.lock() {
+        if let Some(pos) = queue.iter().position(|(k, _)| k == &key) {
+            queue.remove(pos);
+        }
+        if queue.len() >= MAX_POP_LAUNCHES {
+            queue.pop_front();
+        }
+        queue.push_back((
             key.clone(),
             PopLaunch {
                 origin: position,
                 target,
             },
-        );
+        ));
+        POP_LAUNCH_COUNT.store(queue.len(), Ordering::Relaxed);
     }
     crate::reset_transition(&key);
 }
@@ -103,18 +115,25 @@ fn record_pop_launch(
 /// cleanly to centered presentation instead of emerging from an older click.
 pub fn clear_pop_origin(key: impl Into<ElementId>) {
     let key = key.into();
-    if let Ok(mut map) = POP_LAUNCHES.lock() {
-        map.remove(&key);
+    if let Ok(mut queue) = POP_LAUNCHES.lock() {
+        if let Some(pos) = queue.iter().position(|(k, _)| k == &key) {
+            queue.remove(pos);
+            POP_LAUNCH_COUNT.store(queue.len(), Ordering::Relaxed);
+        }
     }
     crate::reset_transition(&key);
 }
 
 /// Read the latest recorded launch metadata for `key`, if any.
+#[inline]
 pub fn pop_launch(key: &ElementId) -> Option<PopLaunch> {
+    if POP_LAUNCH_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     POP_LAUNCHES
         .lock()
         .ok()
-        .and_then(|map| map.get(key).copied())
+        .and_then(|queue| queue.iter().rev().find(|(k, _)| k == key).map(|(_, v)| *v))
 }
 
 /// Read the latest recorded window-space launch origin for `key`, if any.

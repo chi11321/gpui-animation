@@ -164,66 +164,97 @@ impl StyleMask {
     }
 
     /// Copy only the masked fields from `src` into `dst`.
+    /// Iterates only set bits via `trailing_zeros()` so 1–2 animated fields
+    /// skip checking all 19 field groups.
+    #[inline]
     pub fn apply(self, src: &StyleRefinement, dst: &mut StyleRefinement) {
-        if self.0 == 0 {
-            return;
+        let mut bits = self.0;
+        while bits != 0 {
+            let tz = bits.trailing_zeros();
+            bits &= bits - 1;
+            match 1u32 << tz {
+                Self::SCROLLBAR_WIDTH => dst.scrollbar_width = src.scrollbar_width,
+                Self::ASPECT_RATIO => dst.aspect_ratio = src.aspect_ratio,
+                Self::SIZE => dst.size = src.size.clone(),
+                Self::MAX_SIZE => dst.max_size = src.max_size.clone(),
+                Self::MIN_SIZE => dst.min_size = src.min_size.clone(),
+                Self::MARGIN => dst.margin = src.margin.clone(),
+                Self::PADDING => dst.padding = src.padding.clone(),
+                Self::BORDER_WIDTHS => dst.border_widths = src.border_widths.clone(),
+                Self::GAP => dst.gap = src.gap.clone(),
+                Self::FLEX_BASIS => dst.flex_basis = src.flex_basis,
+                Self::FLEX_GROW => dst.flex_grow = src.flex_grow,
+                Self::FLEX_SHRINK => dst.flex_shrink = src.flex_shrink,
+                Self::BACKGROUND => dst.background = src.background.clone(),
+                Self::BORDER_COLOR => dst.border_color = src.border_color,
+                Self::CORNER_RADII => dst.corner_radii = src.corner_radii.clone(),
+                Self::BOX_SHADOW => dst.box_shadow = src.box_shadow.clone(),
+                Self::OPACITY => dst.opacity = src.opacity,
+                Self::INSET => dst.inset = src.inset.clone(),
+                Self::TEXT => dst.text = src.text.clone(),
+                _ => {}
+            }
         }
-        if self.0 & Self::SCROLLBAR_WIDTH != 0 {
-            dst.scrollbar_width = src.scrollbar_width;
-        }
-        if self.0 & Self::ASPECT_RATIO != 0 {
-            dst.aspect_ratio = src.aspect_ratio;
-        }
-        if self.0 & Self::SIZE != 0 {
-            dst.size = src.size.clone();
-        }
-        if self.0 & Self::MAX_SIZE != 0 {
-            dst.max_size = src.max_size.clone();
-        }
-        if self.0 & Self::MIN_SIZE != 0 {
-            dst.min_size = src.min_size.clone();
-        }
-        if self.0 & Self::MARGIN != 0 {
-            dst.margin = src.margin.clone();
-        }
-        if self.0 & Self::PADDING != 0 {
-            dst.padding = src.padding.clone();
-        }
-        if self.0 & Self::BORDER_WIDTHS != 0 {
-            dst.border_widths = src.border_widths.clone();
-        }
-        if self.0 & Self::GAP != 0 {
-            dst.gap = src.gap.clone();
-        }
-        if self.0 & Self::FLEX_BASIS != 0 {
-            dst.flex_basis = src.flex_basis;
-        }
-        if self.0 & Self::FLEX_GROW != 0 {
-            dst.flex_grow = src.flex_grow;
-        }
-        if self.0 & Self::FLEX_SHRINK != 0 {
-            dst.flex_shrink = src.flex_shrink;
-        }
-        if self.0 & Self::BACKGROUND != 0 {
-            dst.background = src.background.clone();
-        }
-        if self.0 & Self::BORDER_COLOR != 0 {
-            dst.border_color = src.border_color;
-        }
-        if self.0 & Self::CORNER_RADII != 0 {
-            dst.corner_radii = src.corner_radii.clone();
-        }
-        if self.0 & Self::BOX_SHADOW != 0 {
-            dst.box_shadow = src.box_shadow.clone();
-        }
-        if self.0 & Self::OPACITY != 0 {
-            dst.opacity = src.opacity;
-        }
-        if self.0 & Self::INSET != 0 {
-            dst.inset = src.inset.clone();
-        }
-        if self.0 & Self::TEXT != 0 {
-            dst.text = src.text.clone();
+    }
+
+    /// Interpolate ONLY the fields flagged in `self` directly into `out`.
+    /// Avoids comparing all 19 `StyleRefinement` groups on every animation frame.
+    #[inline]
+    pub fn fast_interpolate(
+        self,
+        from: &StyleRefinement,
+        to: &StyleRefinement,
+        t: f32,
+        out: &mut StyleRefinement,
+    ) {
+        let mut bits = self.0;
+        while bits != 0 {
+            let tz = bits.trailing_zeros();
+            bits &= bits - 1;
+            match 1u32 << tz {
+                Self::SCROLLBAR_WIDTH => {
+                    fast_optional_refine_interp!(from, to, scrollbar_width, t, out);
+                }
+                Self::ASPECT_RATIO => {
+                    fast_optional_refine_interp!(from, to, aspect_ratio, t, out);
+                }
+                Self::SIZE => fast_refine_interp!(from, to, size, t, out),
+                Self::MAX_SIZE => fast_refine_interp!(from, to, max_size, t, out),
+                Self::MIN_SIZE => fast_refine_interp!(from, to, min_size, t, out),
+                Self::MARGIN => fast_refine_interp!(from, to, margin, t, out),
+                Self::PADDING => fast_refine_interp!(from, to, padding, t, out),
+                Self::BORDER_WIDTHS => fast_refine_interp!(from, to, border_widths, t, out),
+                Self::GAP => fast_refine_interp!(from, to, gap, t, out),
+                Self::FLEX_BASIS => fast_optional_refine_interp!(from, to, flex_basis, t, out),
+                Self::FLEX_GROW => fast_optional_refine_interp!(from, to, flex_grow, t, out),
+                Self::FLEX_SHRINK => fast_optional_refine_interp!(from, to, flex_shrink, t, out),
+                Self::BACKGROUND => fast_optional_refine_interp!(from, to, background, t, out),
+                Self::BORDER_COLOR => {
+                    fast_optional_refine_interp!(from, to, border_color, t, out);
+                }
+                Self::CORNER_RADII => fast_refine_interp!(from, to, corner_radii, t, out),
+                Self::BOX_SHADOW => {
+                    if from.box_shadow != to.box_shadow {
+                        let a = from.box_shadow.as_deref().unwrap_or(&[]);
+                        let b = to.box_shadow.as_deref().unwrap_or(&[]);
+                        out.box_shadow = Some(interpolate_shadow_slices(a, b, t));
+                    }
+                }
+                Self::OPACITY => {
+                    if from.opacity != to.opacity {
+                        let a = from.opacity.unwrap_or(1.0);
+                        let b = to.opacity.unwrap_or(1.0);
+                        out.opacity = Some(a.interpolate(&b, t).clamp(0.0, 1.0));
+                    }
+                }
+                Self::INSET => fast_refine_interp!(from, to, inset, t, out),
+                Self::TEXT => {
+                    if from.text != to.text {
+                        from.text.fast_interpolate(&to.text, t, &mut out.text);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -247,47 +278,7 @@ pub trait FastInterpolatable: Clone {
 impl Interpolatable for Hsla {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
-        // Clamp t for color channels so spring overshoot never wraps alpha/lightness.
-        let tc = t.clamp(0.0, 1.0);
-
-        // Fast path: same hue/saturation/lightness, only alpha differs.
-        if self.h == other.h && self.s == other.s && self.l == other.l {
-            return Hsla {
-                h: self.h,
-                s: self.s,
-                l: self.l,
-                a: (self.a + (other.a - self.a) * tc).clamp(0.0, 1.0),
-            };
-        }
-
-        // Resolve hue for achromatic endpoints (s == 0 or l == 0/1) to avoid
-        // sweeping through unrelated hues.
-        let h_from = if self.s <= 0.0 || self.l <= 0.0 || self.l >= 1.0 {
-            other.h
-        } else {
-            self.h
-        };
-        let h_to = if other.s <= 0.0 || other.l <= 0.0 || other.l >= 1.0 {
-            self.h
-        } else {
-            other.h
-        };
-
-        // Shortest path around the hue wheel.
-        let mut dt = h_to - h_from;
-        if dt > 0.5 {
-            dt -= 1.0;
-        } else if dt < -0.5 {
-            dt += 1.0;
-        }
-        let h = (h_from + dt * tc).rem_euclid(1.0);
-
-        Hsla {
-            h,
-            s: (self.s + (other.s - self.s) * tc).clamp(0.0, 1.0),
-            l: (self.l + (other.l - self.l) * tc).clamp(0.0, 1.0),
-            a: (self.a + (other.a - self.a) * tc).clamp(0.0, 1.0),
-        }
+        crate::track::lerp_hsla(*self, *other, t)
     }
 }
 
@@ -345,28 +336,36 @@ impl Interpolatable for FontWeight {
 #[repr(C)]
 pub struct ShadowBackground {
     pub tag: ShadowBackgroundTag,
-    pad0: u32,
+    color_space: u32,
     pub solid: Hsla,
     pub gradient_angle_or_pattern_height: f32,
     pub colors: [LinearColorStop; 2],
     pad1: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub enum ShadowBackgroundTag {
-    #[allow(dead_code)]
     Solid = 0,
     LinearGradient = 1,
     #[allow(dead_code)]
     PatternSlash = 2,
+    #[allow(dead_code)]
+    Checkerboard = 3,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<ShadowBackground>() == std::mem::size_of::<Background>());
+    assert!(std::mem::align_of::<ShadowBackground>() == std::mem::align_of::<Background>());
+};
+
 impl ShadowBackground {
+    #[inline]
     pub fn from(bg: &Background) -> &Self {
         unsafe { &*(bg as *const Background as *const Self) }
     }
 
+    #[inline]
     fn get_effective_colors(&self) -> [LinearColorStop; 2] {
         let fallback = |i: usize| LinearColorStop {
             color: self.solid,
@@ -403,6 +402,7 @@ pub trait LinearColorEqNone {
 }
 
 impl LinearColorEqNone for LinearColorStop {
+    #[inline]
     fn eq_none(&self) -> bool {
         self.color.h == 0.0 && self.color.s == 0.0 && self.color.l == 0.0 && self.color.a == 0.0
     }
@@ -411,12 +411,25 @@ impl LinearColorEqNone for LinearColorStop {
 impl Interpolatable for ShadowBackground {
     #[inline]
     fn interpolate(&self, other: &Self, t: f32) -> Self {
+        // Fast path: Solid -> Solid stays a Solid quad (1x HSLA lerp instead of
+        // 3x, and keeps GPUI on the cheaper Solid fragment shader path).
+        if self.tag == ShadowBackgroundTag::Solid && other.tag == ShadowBackgroundTag::Solid {
+            return Self {
+                tag: ShadowBackgroundTag::Solid,
+                color_space: other.color_space,
+                solid: self.solid.interpolate(&other.solid, t),
+                gradient_angle_or_pattern_height: 0.0,
+                colors: other.colors,
+                pad1: other.pad1,
+            };
+        }
+
         let self_colors = self.get_effective_colors();
         let other_colors = other.get_effective_colors();
 
         Self {
             tag: ShadowBackgroundTag::LinearGradient,
-            pad0: other.pad0,
+            color_space: other.color_space,
             solid: self.solid.interpolate(&other.solid, t),
             gradient_angle_or_pattern_height: refine_interp!(
                 self,

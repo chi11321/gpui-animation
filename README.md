@@ -1,6 +1,6 @@
 # GPUI Animation
 
-`gpui-animation` is a lightweight, VSync-driven declarative animation wrapper for [GPUI](https://github.com/zed-industries/gpui) (`0.3`). It brings CSS-like fluent transitions, analytical damped springs, and mount/unmount presence animations to standard GPUI elements with minimal boilerplate and **zero extra runtime dependencies** beyond `gpui`.
+> A **declarative**, zero-dependency, VSync-driven animation engine for [GPUI](https://github.com/zed-industries/gpui) (`0.3`) — featuring analytical springs, `Presence` lifecycles, `MotionTrack`, and built-in UI presets.
 
 ## ✨ Highlights (v0.3)
 
@@ -10,7 +10,7 @@
 - **Zero-Clone Hot Path & Style Pass-Through**: Mutates styles in place on idle and active frames; uses a property mask (`StyleMask`) so untargeted styles (dynamic layout updates, live theme switches) always pass through fresh.
 - **Analytical Spring Physics**: Built-in `Spring::snappy()`, `Spring::smooth()`, `Spring::bouncy()`, and custom `(stiffness, damping, mass)` springs with physical velocity continuity on mid-flight interruption.
 - **Presence Lifecycle**: `Presence` keeps conditionally rendered modals/overlays mounted until their exit animation finishes, then cleanly unmounts them.
-- **High-Level Presets**: `preset::pop` for origin-anchored modal/popover morphs, `preset::backdrop` for unified zero-lag under-element glow/shadow layers, and global `set_time_scale()` for live animation speed control.
+- **High-Level Presets**: `preset::pop` for origin-anchored modal/popover morphs, `preset::popover` for non-scaling directional-slide floating popovers, `preset::reveal` for declarative slide+fade disclosures, `preset::backdrop` for unified zero-lag under-element glow/shadow layers, `MotionTrack<N>` for generic animated tracks, and global `set_time_scale()` for live animation speed control.
 - **Smart Color & Gradient Interpolation**: Shortest-path HSLA hue interpolation (with achromatic endpoint handling and overshoot clamping) plus `LinearGradient` support.
 
 ## 🚀 Getting Started
@@ -109,20 +109,26 @@ fn render_card_grid(cards: Vec<Div>) -> impl IntoElement {
 
 Designed for high-refresh-rate desktop UIs (60 / 120 / 144 / 240 Hz):
 
-- **Zero-Clone Idle Path**: Steady-state frames move `child.style()` in and out with `std::mem::take` and perform **zero** full `StyleRefinement` clones.
-- **In-Place Frame Interpolation (`FastInterpolatable` + `StyleMask`)**: Active animation frames interpolate directly into `cur` without cloning `StyleRefinement`, and a bitmask (`StyleMask`) copies back only the 1–2 fields actually animating while letting static/theme properties pass through untouched.
-- **True Zero-Idle & Single-View VSync**: Driven exclusively by GPUI's `window.request_animation_frame()` on the owning view — no background threads, no `smol::Timer` polling, zero CPU usage when idle, and zero unnecessary repaints on other windows.
-- **Automatic Memory Reclamation**: Animation state is stored in GPUI's `window.use_keyed_state` and automatically reclaimed when an element unmounts (no unbounded global `DashMap`).
-- **O(1) Analytical Springs**: Closed-form damped harmonic oscillator solves position and velocity in constant time at any frame rate, carrying physical momentum seamlessly across mid-flight interruptions.
-- **Allocation-Free Gradient Interpolation (`ShadowBackground`)**: Uses `#[repr(C)]` layout to interpolate `Solid` and 2-stop `LinearGradient` fills directly.
+- **Zero-Alloc Transitions & Curves**: All built-in easing curves (`&'static dyn Transition`) and analytical `Spring`s (`Copy`) are stored inline inside `TransitionKind` with **zero `Arc` heap allocations** and zero atomic refcount traffic on every render frame.
+- **Zero-Entity `Presence`**: `Presence` stores its tiny state directly in GPUI's `(GlobalElementId, TypeId)` element state slot (`window.with_element_state`) — zero `Entity` creation, zero observer subscriptions, zero `NamedChild` boxing, and zero clock syscalls when idle.
+- **Lock-Free Hot Path**: Reset-epoch checks use relaxed `AtomicU64` version counters (`item_reset_version()`), and `preset::pop` uses a lock-free `AtomicUsize` count guard — zero mutex locks on normal frames.
+- **Bitmask-Scoped In-Place Interpolation (`StyleMask`)**: Active animation frames iterate only the set bits in `StyleMask` via `trailing_zeros()`, interpolating directly into `cur` without cloning `StyleRefinement` or scanning untouched style fields; `Solid -> Solid` backgrounds stay on GPUI's fast solid-color quad path (1× HSLA lerp instead of downgrading to a `LinearGradient` shader).
+- **Pooled Backdrop Layer**: `preset::backdrop` recycles command buffers via a thread-local pool and keeps `BackdropEmitter<F>` generic over the prepaint closure — zero `Rc`, `RefCell`, or closure `Box` allocations per card per frame.
+- **True Zero-Idle & Single-View VSync**: Driven exclusively by GPUI's `window.request_animation_frame()` on the owning view — no background threads, no polling timers, zero CPU usage when idle.
+- **Single-Pass O(1) Analytical Springs**: Closed-form damped harmonic oscillator solves `(position, velocity, settled)` in a single pass with `sin_cos()` and one `sqrt()`, carrying physical momentum seamlessly across mid-flight interruptions.
 
 ## 🎮 Examples
 
 Run any example from the repository root:
 
 ```bash
+# Built-in presets (one example per preset)
 cargo run --example backdrop_glow
 cargo run --example pop_origin
+cargo run --example popover
+cargo run --example reveal
+
+# Core engine & transitions
 cargo run --example synchronized_drawer
 cargo run --example spring
 cargo run --example presence

@@ -74,6 +74,7 @@ impl Spring {
     ///
     /// At `t = 0`: `position = 0.0`, `velocity = initial_velocity`.
     /// As `t → ∞`: `position → 1.0`, `velocity → 0.0`.
+    #[inline]
     pub fn sample_with_velocity(&self, t_secs: f32, initial_velocity: f32) -> (f32, f32) {
         if t_secs <= 0.0 {
             return (0.0, initial_velocity);
@@ -84,7 +85,8 @@ impl Spring {
         let c = self.damping.max(0.0);
 
         let omega0 = (k / m).sqrt();
-        let zeta = c / (2.0 * (k * m).sqrt());
+        // Since sqrt(k * m) == sqrt(k / m) * m == omega0 * m, avoids a second sqrt.
+        let zeta = c / (2.0 * omega0 * m);
 
         // Solve for displacement y(t) = x(t) - 1, where y(0) = -1, y'(0) = v0.
         let y0 = -1.0_f32;
@@ -92,24 +94,25 @@ impl Spring {
 
         let (y, v) = if zeta < 1.0 - 1e-5 {
             // Underdamped (gentle oscillation)
+            let zeta_omega = zeta * omega0;
             let omega_d = omega0 * (1.0 - zeta * zeta).sqrt();
-            let decay = (-zeta * omega0 * t_secs).exp();
+            let decay = (-zeta_omega * t_secs).exp();
             let a = y0;
-            let b = (v0 + zeta * omega0 * y0) / omega_d;
-            let cos = (omega_d * t_secs).cos();
-            let sin = (omega_d * t_secs).sin();
+            let b = (v0 + zeta_omega * y0) / omega_d;
+            let (sin, cos) = (omega_d * t_secs).sin_cos();
             let y = decay * (a * cos + b * sin);
             let v = decay
-                * ((-zeta * omega0 * a + omega_d * b) * cos
-                    + (-zeta * omega0 * b - omega_d * a) * sin);
+                * ((-zeta_omega * a + omega_d * b) * cos
+                    + (-zeta_omega * b - omega_d * a) * sin);
             (y, v)
         } else if (zeta - 1.0).abs() <= 1e-5 {
             // Critically damped (fastest settle without overshoot)
             let decay = (-omega0 * t_secs).exp();
             let a = y0;
             let b = v0 + omega0 * y0;
-            let y = decay * (a + b * t_secs);
-            let v = decay * (b - omega0 * (a + b * t_secs));
+            let at_b = a + b * t_secs;
+            let y = decay * at_b;
+            let v = decay * (b - omega0 * at_b);
             (y, v)
         } else {
             // Overdamped
@@ -128,35 +131,53 @@ impl Spring {
         (1.0 + y, v)
     }
 
-    /// Returns `true` when the spring has converged within settling tolerance.
-    pub fn is_settled(&self, t_secs: f32, initial_velocity: f32) -> bool {
+    /// Evaluate `(position, velocity, settled)` in a single closed-form pass,
+    /// avoiding computing `exp`/`sin`/`cos` twice per frame.
+    #[inline]
+    pub fn sample_or_settle(&self, t_secs: f32, initial_velocity: f32) -> (f32, f32, bool) {
         if t_secs >= MAX_SPRING_SECS {
-            return true;
+            return (1.0, 0.0, true);
         }
         let (pos, vel) = self.sample_with_velocity(t_secs, initial_velocity);
-        (1.0 - pos).abs() < POS_EPSILON && vel.abs() < VEL_EPSILON
+        if (1.0 - pos).abs() < POS_EPSILON && vel.abs() < VEL_EPSILON {
+            (1.0, 0.0, true)
+        } else {
+            (pos, vel, false)
+        }
+    }
+
+    /// Returns `true` when the spring has converged within settling tolerance.
+    #[inline]
+    pub fn is_settled(&self, t_secs: f32, initial_velocity: f32) -> bool {
+        self.sample_or_settle(t_secs, initial_velocity).2
     }
 }
 
 impl Transition for Spring {
-    fn run(&self, start: Instant, _duration: Duration) -> f32 {
-        let t = crate::transition::scaled_elapsed_secs(start);
-        if self.is_settled(t, 0.0) {
-            1.0
-        } else {
-            self.sample_with_velocity(t, 0.0).0
-        }
+    #[inline]
+    fn sample_at(&self, elapsed_secs: f32, _duration: Duration) -> (f32, bool) {
+        let (pos, _, settled) = self.sample_or_settle(elapsed_secs, 0.0);
+        (pos, settled)
     }
 
+    #[inline]
+    fn run(&self, start: Instant, _duration: Duration) -> f32 {
+        self.sample_or_settle(crate::transition::scaled_elapsed_secs(start), 0.0)
+            .0
+    }
+
+    #[inline]
     fn calculate(&self, t: f32) -> f32 {
         // Fallback when called as a normalized [0, 1] curve (assumes ~0.5s window).
         self.sample_with_velocity(t * 0.5, 0.0).0
     }
 
+    #[inline]
     fn is_finished(&self, start: Instant, _duration: Duration) -> bool {
         self.is_settled(crate::transition::scaled_elapsed_secs(start), 0.0)
     }
 
+    #[inline]
     fn as_spring(&self) -> Option<Spring> {
         Some(*self)
     }

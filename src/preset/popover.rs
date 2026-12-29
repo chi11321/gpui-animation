@@ -46,8 +46,7 @@ use std::time::Duration;
 use gpui::{App, Bounds, ElementId, Pixels, Point, Size, Styled, Window, point, px, size};
 
 use crate::presence::{Presence, PresencePhase};
-use crate::transition::general::EaseOutCubic;
-use crate::transition::{IntoArcTransition, Transition};
+use crate::transition::{IntoArcTransition, Transition, TransitionKind, shared_ease_out_cubic};
 
 /// Preferred vertical side on which a [`Popover`] opens relative to its anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +111,7 @@ impl PopoverConfig {
             viewport_margin: px(12.0),
             slide_distance: px(12.0),
             duration: Duration::from_millis(220),
-            transition: EaseOutCubic.into_arc(),
+            transition: shared_ease_out_cubic(),
         }
     }
 
@@ -348,11 +347,11 @@ impl Popover {
         cx: &mut App,
     ) -> PopoverSample {
         let present = self.open && self.anchor.is_some();
-        let presence = Presence::with_arc_transition(
+        let presence = Presence::with_transition_kind(
             self.id,
             present,
             self.config.duration,
-            self.config.transition.clone(),
+            TransitionKind::from_arc_ref(&self.config.transition),
         )
         .sample(window, cx);
 
@@ -381,13 +380,19 @@ impl Popover {
 /// Extension trait applying a sampled [`PopoverSample`]'s absolute position,
 /// full resting size, and opacity onto any styled GPUI element.
 pub trait PopoverExt: Styled + Sized {
+    #[inline]
     fn with_popover(self, sample: PopoverSample) -> Self {
-        self.absolute()
+        let el = self
+            .absolute()
             .left(sample.position.x)
             .top(sample.position.y)
             .w(sample.size.width)
-            .h(sample.size.height)
-            .opacity(sample.progress)
+            .h(sample.size.height);
+        if sample.progress < 0.9999 {
+            el.opacity(sample.progress)
+        } else {
+            el
+        }
     }
 }
 
