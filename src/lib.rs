@@ -36,6 +36,10 @@ pub mod prelude {
         PopConfig, PopGeometry, PopLaunch, PopOriginExt, PopTarget, PopTransitionExt,
         clear_pop_origin, pop_launch, pop_origin, record_pop_origin, record_pop_origin_to,
     };
+    pub use crate::preset::popover::{
+        Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverGeometry, PopoverSample,
+        PopoverSide,
+    };
     pub use crate::transition::Transition;
     pub use crate::transition::general::{
         Delay, EaseInExpo, EaseInOutCubic, EaseInOutQuad, EaseInOutSine, EaseInQuad, EaseOutCubic,

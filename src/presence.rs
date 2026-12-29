@@ -86,6 +86,20 @@ impl Presence {
         }
     }
 
+    pub(crate) fn with_arc_transition(
+        id: impl Into<ElementId>,
+        present: bool,
+        duration: Duration,
+        transition: Arc<dyn Transition>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            present,
+            duration,
+            transition,
+        }
+    }
+
     pub fn sample(self, window: &mut Window, cx: &mut App) -> PresenceSample {
         let key = ElementId::NamedChild(self.id.into(), "__gpui_anim_presence".into());
         let init_present = self.present;
